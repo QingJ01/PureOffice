@@ -197,10 +197,10 @@ impl SlidesView {
         if let Err(error)=next.validate(){return Some(Err(error.into()));}
         if old!=next {
             let Some(index)=self.selected else{return Some(Err("所选图表已改变 / The selected chart changed".into()));};let mut path=self.group_stack.clone();path.push(index);
-            let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(self.current)else{return Some(Err("幻灯片不存在 / The slide no longer exists".into()));};
+            let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(self.current)else{return Some(Err("幻灯片不存在 / The slide no longer exists".into()));};slide.dirty=true;
             let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return Some(Err("图表目标不存在 / The chart target no longer exists".into()));};
             if shape.id!=target_id||shape.chart.as_ref()!=Some(&old){return Some(Err("图表模型已改变 / The chart model changed".into()));}
-            shape.chart=Some(next.clone());shape.dirty=true;slide.dirty=true;
+            shape.chart=Some(next.clone());shape.dirty=true;
             shape.refresh_chart_axes(&candidate.pkg);let explicit_axes=shape.chart_has_explicit_axes;
             if let Err(error)=candidate.save(){return Some(Err(error));}
             self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(next);s.chart_has_explicit_axes=explicit_axes;s.dirty=true;}self.changed(cx);

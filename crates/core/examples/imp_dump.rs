@@ -6,7 +6,7 @@ fn show(b: &pureoffice_core::model::Block, d: usize) {
 fn main() {
     let path = std::env::args().nth(1).unwrap_or("../docs/artifacts/m3-sample.docx".into());
     let bytes = std::fs::read(path).unwrap();
-    let out = pureoffice_core::docx::import(&bytes, &pureoffice_core::docx::ImportOptions { library_root: Some(std::path::Path::new("/tmp/wordlib")) }).unwrap();
+    let out = pureoffice_core::docx::import(&bytes, &pureoffice_core::docx::ImportOptions { library_root: Some(std::path::Path::new("/tmp/wordlib")), ..Default::default() }).unwrap();
     println!("title={:?} warnings={:?} missing={}", out.doc.title.text, out.warnings, out.missing);
     for b in &out.doc.blocks {
         if let pureoffice_core::model::BlockKind::Table(t) = &b.kind {

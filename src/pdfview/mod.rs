@@ -6,10 +6,10 @@ use crate::fluent;
 use crate::input::{TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
-use crate::save_conflict::{FileFingerprint,SaveTarget};
+use crate::saving::{Job,Saver};
 use gpui::{prelude::FluentBuilder, *};
-use pureoffice_opc::Family;
-use pureoffice_pdf::{Anno, Char, FormEdit, FormField, FormId, FormKind, FormValue, Hit, PageEdit, Pdf};
+use pureoffice_opc::{Family, FileKind};
+use pureoffice_pdf::{Anno, Char, FormEdit, FormField, FormId, FormKind, FormValue, Hit, PageEdit, Pdf, TextIndex};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -58,11 +58,24 @@ fn split_files(sources:&[Pdf])->Option<Vec<Vec<u8>>> {
     sources.iter().enumerate().map(|(i,pdf)|pdf.update(&[],&(0..sources.len()).filter(|p|*p!=i).collect())).collect()
 }
 
+/// A written file, opened again.
+pub(crate) struct Saved {
+    pdf: Pdf,
+    bookmarks: Vec<pureoffice_pdf::Bookmark>,
+    annots: HashMap<usize, Vec<Anno>>,
+    forms: HashMap<usize,Vec<FormField>>,
+}
+
+impl Saved {
+    fn read(pdf:Pdf)->Self {
+        Self {bookmarks:pdf.bookmarks(),annots:pdf.all_annots().into_iter().collect(),forms:forms::collect(&pdf),pdf}
+    }
+}
+
 pub struct PdfView {
     pdf: Option<Pdf>,
     path: Option<PathBuf>,
-    save_pending: bool,
-    save_fingerprint: Option<FileFingerprint>,
+    saver: Saver,
     title: String,
     focus: FocusHandle,
     /// Points → logical px.
@@ -82,6 +95,11 @@ pub struct PdfView {
     find: Option<Entity<TextField>>,
     query: String,
     hits: Vec<Hit>,
+    /// The file's text while 查找 is open, and the task reading it.
+    text: Option<TextIndex>,
+    reading: Option<Task<()>>,
+    /// The search (direction, query) that goes on once the text is read.
+    waiting: Option<(i32, String)>,
     /// The scroll offset the current hit was shown at: until it changes, the hit's page is the current one.
     hit_at: f32,
     hit: usize,
@@ -151,8 +169,7 @@ impl PdfView {
                 TextFieldEvent::ShiftSubmit => v.step(-1, f.read(cx).text.clone(), cx),
                 TextFieldEvent::Cancel => {
                     v.find = None;
-                    v.hits.clear();
-                    v.query.clear();
+                    v.forget_text();
                     window.focus(&v.focus);
                     cx.notify();
                 }
@@ -164,7 +181,30 @@ impl PdfView {
         if let Some(f) = &self.find {
             window.focus(&f.focus_handle(cx));
         }
+        self.read_text(cx);
         cx.notify();
+    }
+
+    /// Read the text to search in the background, unless it is there.
+    fn read_text(&mut self, cx: &mut Context<Self>) {
+        if self.text.is_some() || self.reading.is_some() { return }
+        let Some(pdf) = self.pdf.clone() else { return };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).clamp(1, 8));
+        let task = cx.background_executor().spawn(async move { pdf.text_index(threads) });
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let text = task.await;
+            this.update(cx, |v, cx| {
+                v.reading = None;
+                v.text = Some(text);
+                if let Some((dir, query)) = v.waiting.take() { v.step(dir, query, cx); }
+            }).ok();
+        }));
+    }
+
+    /// The file changed or 查找 closed: its text and the hits in it go.
+    fn forget_text(&mut self) {
+        (self.text, self.reading, self.waiting) = (None, None, None);
+        self.hits.clear(); self.query.clear(); self.hit = 0;
     }
 
     /// Visible pages as (pdf index, width, height) in display order: deleted
@@ -374,29 +414,17 @@ impl PdfView {
                         v.generation=v.generation.wrapping_add(1); v.pending.clear();
                         v.cache.clear();
                         v.chars.clear();
-                        v.hits.clear();
+                        v.forget_text();
                         v.sel = None;
                         v.dragging = false;
                         v.drag_at = None;
                         v.autoscrolled = None;
                         v.find = None;
-                        v.query.clear(); v.hit=0;
                         v.order = (0..v.pdf.as_ref().map(|p| p.len()).unwrap_or(0)).collect();
                         v.thumb_drag = None;
                         v.thumb_target = None;
                         v.rot.clear(); v.new_annots.clear(); v.removed_annots.clear(); v.gone.clear();
-                        v.annots = v
-                            .pdf
-                            .as_ref()
-                            .map(|p| {
-                                (0..p.len())
-                                    .filter_map(|i| {
-                                        let a = p.annots(i);
-                                        (!a.is_empty()).then_some((i, a))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        v.annots = v.pdf.as_ref().map(|p| p.all_annots().into_iter().collect()).unwrap_or_default();
                         v.forms=v.pdf.as_ref().map(forms::collect).unwrap_or_default();v.form_edits.clear();v.active_form=None;v.form_menu=None;
                         v.changed = true;
                         v.note=Some(crate::settings::tr("已合并 PDF，待保存修改已保留","PDF merged; pending edits retained").into());
@@ -539,9 +567,12 @@ impl PdfView {
         (edits, self.gone.clone())
     }
 
-    fn snapshot(&self) -> Option<Vec<u8>> {
-        let (edits, gone) = self.edits();
-        self.pdf.as_ref()?.edited_bytes_with_forms(&edits, &gone, &self.order,&self.form_edits.values().cloned().collect::<Vec<_>>())
+    fn snapshot(&self) -> Option<Vec<u8>> { self.detached()?() }
+
+    fn detached(&self) -> Option<crate::office::Snapshot> {
+        let (pdf, (edits, gone), order) = (self.pdf.clone()?, self.edits(), self.order.clone());
+        let forms = self.form_edits.values().cloned().collect::<Vec<_>>();
+        Some(Box::new(move || pdf.edited_bytes_with_forms(&edits, &gone, &order, &forms)))
     }
 
     /// Pending page edits and form values that show on the file pages in
@@ -571,37 +602,17 @@ impl PdfView {
         }).collect()
     }
 
-    fn save_approved(&mut self, path: PathBuf, target: SaveTarget, cx: &mut Context<Self>) {
-        self.finish_stroke(cx);
-        let result = (|| -> Result<_, String> {
-            let bytes = self.snapshot().ok_or_else(|| crate::settings::tr("无法完整保存 PDF 修改；原文件和修改均保留", "Cannot serialize all PDF edits; original and pending edits retained").to_string())?;
-            let fresh = Pdf::open(bytes.clone()).map_err(|e| e.to_string())?;
-            let fingerprint=target.write(&path, &bytes).map_err(|e| e.to_string())?;
-            Ok((fresh,fingerprint))
-        })();
-        match result {
-            Ok((fresh,fingerprint)) => {
-                self.save_fingerprint = fingerprint;
-                self.bookmarks=fresh.bookmarks();
-                self.order = (0..fresh.len()).collect();
-                self.annots = (0..fresh.len()).filter_map(|i| { let a = fresh.annots(i); (!a.is_empty()).then_some((i, a)) }).collect();
-                self.title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||self.title.clone());
-                self.generation=self.generation.wrapping_add(1); self.pending.clear(); self.hits.clear(); self.query.clear(); self.hit=0;
-                self.forms=forms::collect(&fresh);self.saved_pdf=Some(fresh.clone()); self.pdf = Some(fresh); self.path = Some(path); self.cache.clear(); self.chars.clear();
-                self.new_annots.clear(); self.removed_annots.clear(); self.rot.clear(); self.gone.clear(); self.sel = None;
-                self.form_edits.clear();self.active_form=None;self.form_menu=None;
-                self.changed = false; self.note = None;
-                cx.emit(DocViewEvent::Saved);
-            }
-            Err(e) => { self.note = Some(crate::localized_format!("无法保存：{}；原文件和修改均保留", "Cannot save: {}; original and pending edits retained",e).into()); }
-        }
-        cx.notify();
-    }
-
     /// Search when the query changed, then move to the next / previous hit.
     fn step(&mut self, dir: i32, query: String, cx: &mut Context<Self>) {
+        self.waiting = None;
         if query != self.query {
-            self.hits = self.pdf.as_ref().map(|p| p.search(&query)).unwrap_or_default();
+            if self.text.is_none() && self.pdf.is_some() && !query.is_empty() {
+                self.waiting = Some((dir, query));
+                self.read_text(cx);
+                cx.notify();
+                return;
+            }
+            self.hits = self.text.as_ref().map(|t| t.search(&query)).unwrap_or_default();
             self.query = query;
             self.hit = if dir > 0 { 0 } else { self.hits.len().saturating_sub(1) };
         } else if !self.hits.is_empty() {
@@ -719,6 +730,14 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Keep at most `THUMBS` rendered thumbnails: those around `near`.
+    fn trim_thumbs(&mut self, vis: &[(usize, f32, f32)], near: &std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if self.cache.keys().filter(|k| k.1 == THUMB_KEY).count() <= THUMBS { return }
+        let keep: HashSet<usize> = vis[near.start.saturating_sub(THUMBS / 4)..(near.end + THUMBS / 4).min(vis.len())].iter().map(|p| p.0).collect();
+        let gone: Vec<_> = self.cache.extract_if(|k, _| k.1 == THUMB_KEY && !keep.contains(&k.0)).map(|(_, image)| image).collect();
+        cx.defer(move |cx| for image in gone { cx.drop_image(image, None); });
+    }
+
     fn request(&mut self, ix: usize, key: u32, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pdf) = self.pdf.clone() else { return };
         if !self.pending.insert((ix, key)) {
@@ -758,6 +777,8 @@ impl PdfView {
 }
 
 const THUMB_KEY: u32 = u32::MAX;
+/// Rendered thumbnails kept, about 120 MB of them.
+const THUMBS: usize = 400;
 
 impl Focusable for PdfView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -768,62 +789,64 @@ impl Focusable for PdfView {
 impl EventEmitter<DocViewEvent> for PdfView {}
 
 impl crate::compatibility::CompatibleSave for PdfView {
-    fn save_pending(&self) -> bool {self.save_pending}
-    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn save_fingerprint(&self) -> Option<FileFingerprint> {self.save_fingerprint}
-    fn write_approved(&mut self,path:PathBuf,target:SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
+    type Extra=Saved;
+    fn saver_mut(&mut self) -> &mut Saver {&mut self.saver}
+    fn edited(&mut self) -> &mut bool {&mut self.changed}
+
+    fn copy_to_save(&mut self,_path:&std::path::Path,cx:&mut Context<Self>) -> Option<Job<Saved>> {
+        self.finish_stroke(cx);
+        self.active_form=None;self.form_menu=None;self.note=None;
+        let build=self.detached();
+        Some(Job {kind:FileKind::Pdf,protection:None,build:Box::new(move|| {
+            let bytes=build.and_then(|b|b()).ok_or_else(||crate::settings::tr("无法完整保存 PDF 修改；原文件和修改均保留", "Cannot serialize all PDF edits; original and pending edits retained").to_string())?;
+            let saved=Saved::read(Pdf::open(bytes.clone()).map_err(|e|e.to_string())?);
+            Ok((bytes,saved))
+        })})
+    }
+
+    fn save_done(&mut self,path:PathBuf,saved:Saved,_cx:&mut Context<Self>) {
+        self.title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||self.title.clone());
+        self.path=Some(path);
+        self.saved_pdf=Some(saved.pdf.clone());
+        // Edits since the copy, and whatever is going on, refer to the pages as
+        // they are: those stay, with their pending edits, and save the same.
+        if self.changed||self.active_form.is_some()||self.form_menu.is_some()||self.stroke.is_some()||self.thumb_drag.is_some()||self.sel.is_some()||self.dragging||self.menu.is_some()||self.note_target.is_some() {return;}
+        self.bookmarks=saved.bookmarks;self.annots=saved.annots;self.forms=saved.forms;
+        self.order=(0..saved.pdf.len()).collect();self.pdf=Some(saved.pdf);
+        self.generation=self.generation.wrapping_add(1);self.pending.clear();self.forget_text();self.cache.clear();self.chars.clear();
+        self.new_annots.clear();self.removed_annots.clear();self.rot.clear();self.gone.clear();self.form_edits.clear();
+    }
+
+    fn save_failed(&mut self,e:&str,_cx:&mut Context<Self>) {
+        self.note=Some(crate::localized_format!("无法保存：{}；原文件和修改均保留", "Cannot save: {}; original and pending edits retained",e).into());
+    }
 }
 
-impl DocView for PdfView {
-    const FAMILY: Family = Family::Pdf;
-    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some() }
+/// A file read and parsed: what [`PdfView`] opens, made on any thread.
+pub(crate) struct PdfFile { path: PathBuf, read: Result<(Saved, crate::save_conflict::FileFingerprint), String> }
 
-    fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut save_fingerprint=None;
-        let (pdf, path, title, note) = match open {
-            DocOpen::File(p) => {
-                let title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match crate::save_conflict::read_file(p).map_err(|e| e.to_string()).and_then(|(bytes,fingerprint)| {
-                    save_fingerprint=Some(fingerprint);
-                    Pdf::open(bytes).map_err(|e| e.to_string())
-                }) {
-                    Ok(pdf) => (Some(pdf), Some(p.clone()), title, None),
-                    Err(e) => (None, Some(p.clone()), title, Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into())),
-                }
-            }
-            // 打印预览: in-memory bytes, no file to bind to.
-            DocOpen::Preview { title, bytes } => match Pdf::open(bytes.clone()) {
-                Ok(pdf) => (Some(pdf), None, title.clone(), None),
-                Err(e) => (None, None, title.clone(), Some(crate::localized_format!("无法预览：{}", "Cannot preview: {}", e).into())),
-            },
-            DocOpen::Backup(meta, bytes) => match Pdf::open(bytes.clone()) {
-                Ok(pdf) => (Some(pdf), None, meta.title.clone(), None),
-                Err(e) => (None, None, meta.title.clone(), Some(e.to_string().into())),
-            },
-            _ => (None, None, "PDF".into(), None),
-        };
-        let preview = matches!(open, DocOpen::Preview { .. });
+impl PdfFile {
+    pub(crate) fn read(path: &std::path::Path) -> Self {
+        let read = crate::save_conflict::read_file(path).map_err(|e| e.to_string()).and_then(|(bytes, fingerprint)| Ok((Saved::read(Pdf::open(bytes).map_err(|e| e.to_string())?), fingerprint)));
+        PdfFile { path: path.into(), read }
+    }
+}
+
+impl PdfView {
+    pub(crate) fn from_file(file: PdfFile, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let title = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match file.read {
+            Ok((pdf, fingerprint)) => { let mut v = Self::build(Some(pdf), Some(file.path), title, None, false, window, cx); v.saver = Saver::opened(Some(fingerprint)); v }
+            Err(e) => Self::build(None, Some(file.path), title, Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()), false, window, cx),
+        }
+    }
+
+    fn build(file: Option<Saved>, path: Option<PathBuf>, title: String, note: Option<SharedString>, preview: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // `annots()` already maps to rendered (post-/Rotate) space, so the
-        // view frame only differs by `self.rot` deltas — zero at open. Print
-        // preview renders native appearances (`Pdf::render`), so it gets no
-        // overlays: they would paint every annotation a second time.
-        let annots: HashMap<usize, Vec<Anno>> = pdf
-            .as_ref()
-            .filter(|_| !preview)
-            .map(|p| {
-                (0..p.len())
-                    .filter_map(|i| {
-                        let a = p.annots(i);
-                        (!a.is_empty()).then_some((i, a))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let forms=if preview {HashMap::new()} else {pdf.as_ref().map(forms::collect).unwrap_or_default()};
+        // view frame only differs by `self.rot` deltas — zero at open.
+        let (pdf, bookmarks, annots, forms) = file.map_or_else(Default::default, |f| (Some(f.pdf), f.bookmarks, f.annots, f.forms));
         let order = pdf.as_ref().map(|p| (0..p.len()).collect()).unwrap_or_default();
-        let changed=matches!(open,DocOpen::Backup(..));
-        let saved_pdf=(!changed).then(||pdf.clone()).flatten();
-        let bookmarks=pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
+        let saved_pdf = pdf.clone();
         let dialogs=cx.new(|cx|{let mut d=Dialogs::new(window,cx);d.family=Family::Pdf;d});
         let form_input=cx.new(|cx|{let mut f=TextField::new(("表单","Form"), cx);f.tab_events=true;f.history_events=true;f});
         let form_sub=cx.subscribe_in(&form_input,window,|v,_,ev:&TextFieldEvent,window,cx|match ev {
@@ -844,7 +867,32 @@ impl DocView for PdfView {
             }
             window.focus(&v.focus);cx.notify();
         });
-        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit_at: 0., hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),forms,form_edits:HashMap::new(),active_form:None,form_input,form_menu:None,undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub,form_sub] }
+        PdfView { pdf, path, title, saver:Saver::opened(None), focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], text: None, reading: None, waiting: None, hit_at: 0., hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),forms,form_edits:HashMap::new(),active_form:None,form_input,form_menu:None,undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed: false, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub,form_sub] }
+    }
+}
+
+impl DocView for PdfView {
+    const FAMILY: Family = Family::Pdf;
+    fn modal_open(&self, cx: &App) -> bool { self.saver.pending||self.dialogs.read(cx).active.is_some() }
+
+    fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        match open {
+            DocOpen::File(p) => Self::from_file(PdfFile::read(p), window, cx),
+            // 打印预览: in-memory bytes, no file to bind to. It renders native
+            // appearances (`Pdf::render`), so it gets no overlays: they would
+            // paint every annotation a second time.
+            DocOpen::Preview { title, bytes } => match Pdf::open(bytes.clone()) {
+                Ok(pdf) => Self::build(Some(Saved { pdf, bookmarks: vec![], annots: HashMap::new(), forms: HashMap::new() }), None, title.clone(), None, true, window, cx),
+                Err(e) => Self::build(None, None, title.clone(), Some(crate::localized_format!("无法预览：{}", "Cannot preview: {}", e).into()), true, window, cx),
+            },
+            DocOpen::Backup(meta, bytes) => {
+                let (pdf, note) = match Pdf::open(bytes.clone()) { Ok(pdf) => (Some(Saved::read(pdf)), None), Err(e) => (None, Some(e.to_string().into())) };
+                let mut v = Self::build(pdf, None, meta.title.clone(), note, false, window, cx);
+                (v.changed, v.saved_pdf) = (true, None);
+                v
+            }
+            _ => Self::build(None, None, "PDF".into(), None, false, window, cx),
+        }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -856,13 +904,15 @@ impl DocView for PdfView {
     }
 
     fn dirty(&self, _cx: &App) -> bool {
-        self.changed || (self.pdf.is_some() && self.path.is_none() && !self.preview)
+        self.changed || self.saver.unsaved() || (self.pdf.is_some() && self.path.is_none() && !self.preview)
     }
+
+    fn saver(&self) -> Option<&Saver> { Some(&self.saver) }
 
     /// Annotations, rotations and deletions append one incremental update to
     /// the file (or to the 另存为 target). Read-only files keep the copy.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_pending {return;}
+        if self.saver.pending || !as_copy && self.saver.again() {return;}
         if as_copy || self.path.is_none() {
             let rx = crate::transfer::save_path(&self.title, cx);
             cx.spawn_in(window, async move |this, cx| {
@@ -876,7 +926,7 @@ impl DocView for PdfView {
             return;
         }
         let Some(path) = self.path.clone() else { return };
-        if !self.changed {
+        if !self.dirty(cx) {
             return;
         }
         crate::compatibility::request(self,path,window,cx);
@@ -901,14 +951,16 @@ impl DocView for PdfView {
         (!self.preview).then(|| crate::ribbon::render(&ribbon(), self, window, cx))
     }
 
+    fn ribbon_look(&mut self) -> Option<crate::ribbon::Look> { (!self.preview).then(|| ribbon().look(self)) }
+
     /// 打印预览: the raw bytes plus the session's edits as one incremental
     /// update (same bytes ⌘S would write).
     fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
         self.snapshot()
     }
 
-    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
-        self.snapshot()
+    fn backup_snapshot(&self, _cx: &App) -> Option<crate::office::Snapshot> {
+        self.detached()
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -1112,12 +1164,20 @@ impl Render for PdfView {
                 (target == Some(vix))
                     .then(|| div().w(px(w)).h(px(2.)).flex_none().bg(fluent::accent(Family::Pdf)).rounded(px(1.)).into_any_element())
             };
-            for (vix, &(i, w, ph)) in vis.iter().enumerate() {
+            // Only the thumbnails in sight are rendered and drawn, with room
+            // for the others: the page, 16 px around it and its number.
+            let line = crate::ui::line_h(11., window);
+            let heights: Vec<f32> = vis.iter().map(|&(_, w, ph)| ph * (THUMB_W / w.max(1.)) + 16. + line).collect();
+            let near = crate::ui::in_sight(&heights, 8., 0., -f32::from(self.rail_scroll.offset().y), window.viewport_size().height.into());
+            let room = |h: &[f32]| div().flex_none().h(px(h.iter().sum())).into_any_element();
+            self.trim_thumbs(&vis, &near, cx);
+            thumbs.push(room(&heights[..near.start]));
+            for (vix, &(i, w, ph)) in vis.iter().enumerate().take(near.end).skip(near.start) {
                 if let Some(m) = marker(vix, THUMB_W + 12.) {
                     thumbs.push(m);
                 }
                 let s = THUMB_W / w.max(1.);
-                if !self.cache.contains_key(&(i, THUMB_KEY)) && i < 400 {
+                if !self.cache.contains_key(&(i, THUMB_KEY)) {
                     self.request(i, THUMB_KEY, s * dpr, window, cx);
                 }
                 let image = self.cache.get(&(i, THUMB_KEY)).cloned();
@@ -1141,6 +1201,7 @@ impl Render for PdfView {
                         .into_any_element(),
                 );
             }
+            thumbs.push(room(&heights[near.end..]));
             if let Some(m) = marker(vis.len(), THUMB_W + 12.) {
                 thumbs.push(m);
             }
@@ -1162,7 +1223,7 @@ impl Render for PdfView {
             div().relative().w(px(RAIL_W)).h_full().flex_none().child(rail)
                 .child(canvas({let o=self.rail_origin.clone();move |b,_,_|o.set(b.origin)},|_,_,_,_|{}).absolute().top_0().left_0().size_full())
         });
-        let status = (!self.query.is_empty()).then(|| if self.hits.is_empty() { crate::settings::tr("无匹配", "No matches").to_string() } else { format!("{} / {}", self.hit + 1, self.hits.len()) });
+        let status = if self.waiting.is_some() { Some(crate::settings::tr("正在查找…", "Searching…").to_string()) } else { (!self.query.is_empty()).then(|| if self.hits.is_empty() { crate::settings::tr("无匹配", "No matches").to_string() } else { format!("{} / {}", self.hit + 1, self.hits.len()) }) };
         let bar = self.find.clone().map(|f| {
             let btn = |id: &'static str, icon: &'static str| div().id(id).size(px(24.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).child(fluent::icon(icon, 14., fluent::text_secondary()));
             div()
@@ -1181,7 +1242,7 @@ impl Render for PdfView {
                 .child(btn("pdf-find-next", "chevron_down").on_click(cx.listener(|v, _, _, cx| { let q = v.find.as_ref().map(|f| f.read(cx).text.clone()).unwrap_or_default(); v.step(1, q, cx) })))
                 .child(div().text_size(px(12.)).text_color(fluent::text_secondary()).children(status))
                 .child(div().flex_1())
-                .child(btn("pdf-find-close", "dismiss").on_click(cx.listener(|v, _, window, cx| { v.find = None; v.hits.clear(); v.query.clear(); window.focus(&v.focus); cx.notify() })))
+                .child(btn("pdf-find-close", "dismiss").on_click(cx.listener(|v, _, window, cx| { v.find = None; v.forget_text(); window.focus(&v.focus); cx.notify() })))
         });
         let notice=self.note.clone().map(|note|div().id("pdf-notice").flex_none().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).bg(fluent::surface()).text_color(fluent::text()).text_size(px(12.)).border_b_1().border_color(fluent::stroke()).child(div().flex_1().min_w_0().child(note)).child(div().id("pdf-notice-close").cursor_pointer().px(px(8.)).child(crate::settings::tr("关闭","Dismiss")).on_click(cx.listener(|v,_,_,cx| { v.note=None; cx.notify(); }))));
         let content = div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().children(notice).children(bar).child(body);
@@ -1368,7 +1429,9 @@ fn hex(v: u32) -> Hsla {
 
 type C = Cmd<PdfView>;
 
-fn ribbon() -> Ribbon<PdfView> {
+fn ribbon() -> std::rc::Rc<Ribbon<PdfView>> { crate::ribbon::shared(build_ribbon) }
+
+fn build_ribbon() -> Ribbon<PdfView> {
     let home = tab("pdf-home", "开始", "Home", vec![
         group("导航", "Navigate", "document_one_page", vec![
             Ctl::Big(C::new("pdf-prev", "上一页", "Previous page", "chevron_up", |v, _, cx| { let c = v.current(); v.go(c.saturating_sub(1), cx) })),
@@ -1441,5 +1504,144 @@ mod tests {
         assert_eq!(most_visible_page([800.,600.].into_iter(),0.,500.),0);
         assert_eq!(most_visible_page([800.,600.].into_iter(),9000.,500.),1);
         assert_eq!(most_visible_page([].into_iter(),0.,500.),0);
+    }
+}
+
+#[cfg(test)]
+mod long_tests {
+    use super::{PdfView, THUMB_KEY, THUMB_W, THUMBS};
+    use crate::office::{DocOpen, DocView};
+    use gpui::{Entity, TestAppContext, VisualTestContext, point, px, size};
+    use pureoffice_core::pdf::{Item, PagePaint, PdfAlign, PdfDoc, Span};
+
+    /// `n` pages, each saying its number.
+    fn open(n: usize, cx: &mut TestAppContext) -> (Entity<PdfView>, &mut VisualTestContext) {
+        let page = |i: usize| {
+            let span = Span { text: format!("Page {i} of many"), font: "Arial".into(), size: 12., bold: false, italic: false, color: pureoffice_core::palette::hex(0), bg: None, underline: false, strike: false };
+            PagePaint { items: vec![Item::Text { x: 80., y: 100., w: 400., align: PdfAlign::Left, line: 0., spans: vec![span] }], size: None }
+        };
+        let bytes = pureoffice_core::pdf_portable::render(&PdfDoc { w: 300., h: 200., scale: 0.75, pages: (1..=n).map(page).collect() }).unwrap();
+        let dir = std::env::temp_dir().join(format!("pureoffice-pdf-long-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("long.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        let (view, cx) = cx.add_window_view(move |window, cx| PdfView::open(&DocOpen::File(path), window, cx));
+        std::fs::remove_dir_all(dir).unwrap();
+        cx.simulate_resize(size(px(900.), px(640.)));
+        cx.update(|window, app| window.draw(app).clear());
+        (view, cx)
+    }
+
+    impl PdfView {
+        pub(crate) fn note_for_test(&mut self, text: &str, cx: &mut gpui::Context<Self>) {
+            self.note_target = Some((0, None, (20., 20.)));
+            self.apply_note(text, cx);
+        }
+    }
+
+    /// What a save being written holds is not what the file holds yet: taking
+    /// it back is a change. And a page being worked on is not replaced.
+    #[gpui::test(iterations = 4)]
+    fn undo_and_pages_in_use_survive_a_save(cx: &mut TestAppContext) {
+        let (view, cx) = open(3, cx);
+        let dir = std::env::temp_dir().join(format!("pureoffice-pdf-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.pdf");
+        let save = |cx: &mut VisualTestContext| cx.update(|window, app| view.update(app, |v, cx| crate::compatibility::request(v, path.clone(), window, cx)));
+        let notes = || pureoffice_pdf::Pdf::open(std::fs::read(&path).unwrap()).unwrap().annots(0).len();
+        for steps in 0..5 {
+            view.update(cx, |v, cx| v.note_for_test("一", cx));
+            save(cx);
+            for _ in 0..steps { cx.executor().tick(); }
+            view.update(cx, |v, cx| v.history(false, cx));
+            cx.run_until_parked();
+            assert_eq!(notes(), 1, "{steps}");
+            view.read_with(cx, |v, cx| assert!(v.dirty(cx) && v.annots.get(&0).is_none_or(Vec::is_empty), "{steps}: the undo was lost"));
+            view.update(cx, |v, cx| v.history(true, cx));
+            view.read_with(cx, |v, cx| assert!(!v.dirty(cx), "{steps}: back at what the file holds"));
+            view.update(cx, |v, cx| v.history(false, cx));
+            save(cx);
+            cx.run_until_parked();
+            assert_eq!(notes(), 0, "{steps}");
+            view.read_with(cx, |v, cx| assert!(!v.dirty(cx) && v.new_annots.is_empty()));
+        }
+        // Not in use: the pages are the file's. In use: they stay, and save the same.
+        for busy in [false, true] {
+            view.update(cx, |v, cx| v.note_for_test("二", cx));
+            save(cx);
+            view.update(cx, |v, _| v.menu = busy.then(|| (0, point(px(1.), px(1.)))));
+            cx.run_until_parked();
+            view.update(cx, |v, cx| { assert!(!v.dirty(cx)); assert_eq!(v.new_annots.is_empty(), !busy); v.menu = None; });
+            let once = std::fs::read(&path).unwrap();
+            save(cx);
+            cx.run_until_parked();
+            assert_eq!(notes(), 1 + busy as usize);
+            if busy { assert!(std::fs::read(&path).unwrap() == once, "the same edits on the same file"); }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_search_goes_on_once_the_text_is_read(cx: &mut TestAppContext) {
+        let (view, cx) = open(40, cx);
+        view.update(cx, |v, cx| {
+            v.step(1, "never shown".into(), cx);
+            v.step(-1, "of many".into(), cx);
+            assert!(v.waiting.is_some() && v.hits.is_empty() && v.query.is_empty(), "nothing is read on the main thread");
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            assert_eq!((v.waiting.is_none(), v.hits.len(), v.hit, v.query.as_str()), (true, 40, 39, "of many"), "the last query, backwards");
+            v.step(1, "of many".into(), cx);
+            assert_eq!(v.hit, 0);
+            v.step(1, "page 7 ".into(), cx);
+            assert_eq!(v.hits.iter().map(|h| h.page).collect::<Vec<_>>(), [6], "now at once");
+            v.step(1, "zzqx".into(), cx);
+            assert!(v.hits.is_empty() && v.query == "zzqx");
+            v.step(1, String::new(), cx);
+            assert!(v.hits.is_empty() && v.waiting.is_none());
+            // The file changes, or 查找 closes, while its text is read.
+            v.forget_text();
+            v.step(1, "of many".into(), cx);
+            v.forget_text();
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| assert!(v.text.is_none() && v.reading.is_none() && v.hits.is_empty() && v.query.is_empty()));
+    }
+
+    /// Any page's thumbnail is rendered when it comes in sight, and only then.
+    #[gpui::test]
+    fn the_rail_renders_the_thumbnails_in_sight(cx: &mut TestAppContext) {
+        let n = THUMBS + 200;
+        let (view, cx) = open(n, cx);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, app| window.draw(app).clear());
+            cx.run_until_parked();
+        };
+        let thumbs = |v: &PdfView| { let mut t: Vec<usize> = v.cache.keys().filter(|k| k.1 == THUMB_KEY).map(|k| k.0).collect(); t.sort(); t };
+        draw(cx);
+        let (pitch, end) = view.update_in(cx, |v, window, _| {
+            let got = thumbs(v);
+            assert!((4..20).contains(&got.len()) && got == (0..got.len()).collect::<Vec<_>>(), "{got:?}");
+            let (_, w, h) = v.vis()[0];
+            let pitch = h * THUMB_W / w + 16. + crate::ui::line_h(11., window);
+            let end = f32::from(v.rail_scroll.max_offset().height);
+            assert!((end + f32::from(v.rail_scroll.bounds().size.height) - pitch * n as f32 - 16.).abs() < 8., "the rail is as long as all of them");
+            (pitch, end)
+        });
+        let mut top = 0.;
+        while top < end {
+            top = (top + 700.).min(end);
+            view.update(cx, |v, cx| { v.rail_scroll.set_offset(point(px(0.), px(-top))); cx.notify(); });
+            draw(cx);
+            view.update(cx, |v, _| {
+                let got = thumbs(v);
+                let first = ((top - 8.) / pitch).max(0.) as usize;
+                for i in first..(((top + f32::from(v.rail_scroll.bounds().size.height) - 8.) / pitch) as usize + 1).min(n) { assert!(got.contains(&i), "page {i} is in sight at {top}"); }
+                assert!(got.len() < THUMBS + 40, "{} are kept", got.len());
+            });
+        }
+        view.update(cx, |v, _| assert!(thumbs(v).contains(&(n - 1)) && !thumbs(v).contains(&0)));
     }
 }

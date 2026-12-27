@@ -21,7 +21,8 @@ use core_text::{
     font_descriptor::{
         CTFontDescriptor, CTFontDescriptorCopyAttributes, CTFontDescriptorCreateCopyWithFeature,
         CTFontDescriptorCreateWithAttributes, CTFontDescriptorCreateWithNameAndSize,
-        CTFontDescriptorRef, kCTFontCascadeListAttribute, kCTFontFeatureSettingsAttribute,
+        CTFontDescriptorRef, SymbolicTraitAccessors, kCTFontBoldTrait,
+        kCTFontCascadeListAttribute, kCTFontFeatureSettingsAttribute,
     },
 };
 use font_kit::font::Font as FontKitFont;
@@ -96,10 +97,24 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
 fn generate_fallback_array(fallbacks: &FontFallbacks, font_ref: CTFontRef) -> CFMutableArrayRef {
     unsafe {
         let fallback_array = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+        // pureoffice: a bold font falls back to bold. CoreText finds that weight
+        // itself for the system's own fonts only, and not on every macOS.
+        let bold = CTFont::wrap_under_get_rule(font_ref).symbolic_traits().is_bold();
         for user_fallback in fallbacks.fallback_list() {
             let name = CFString::from(user_fallback.as_str());
-            let fallback_desc =
+            let mut fallback_desc =
                 CTFontDescriptorCreateWithNameAndSize(name.as_concrete_TypeRef(), 0.0);
+            if bold {
+                let bold_desc = CTFontDescriptorCreateCopyWithSymbolicTraits(
+                    fallback_desc,
+                    kCTFontBoldTrait,
+                    kCTFontBoldTrait,
+                );
+                if !bold_desc.is_null() {
+                    CFRelease(fallback_desc as _);
+                    fallback_desc = bold_desc;
+                }
+            }
             CFArrayAppendValue(fallback_array, fallback_desc as _);
             CFRelease(fallback_desc as _);
         }
@@ -140,6 +155,11 @@ unsafe extern "C" {
         matrix: *const CGAffineTransform,
         attributes: CTFontDescriptorRef,
     ) -> CTFontRef;
+    fn CTFontDescriptorCreateCopyWithSymbolicTraits(
+        original: CTFontDescriptorRef,
+        value: u32,
+        mask: u32,
+    ) -> CTFontDescriptorRef;
     fn CTFontCopyDefaultCascadeListForLanguages(
         font: CTFontRef,
         languagePrefList: CFArrayRef,

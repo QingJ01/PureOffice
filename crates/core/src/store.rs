@@ -381,6 +381,12 @@ pub fn export_path_in(root: &std::path::Path, src: &str) -> Option<PathBuf> {
     (path.starts_with(root) && path.is_file()).then_some(path)
 }
 
+/// A picture of a document: extracted under `root` (the app's data folder), or in the library,
+/// where pictures were put before and a note's are.
+pub fn own_file(root: &std::path::Path, src: &str) -> Option<PathBuf> { first_in([root, &Store::root_dir()], src) }
+
+fn first_in(roots: [&std::path::Path; 2], src: &str) -> Option<PathBuf> { roots.into_iter().find_map(|root| export_path_in(root, src)) }
+
 pub const EXPORT_FILE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Bound the actual read as well as metadata: files can grow after inspection.
@@ -1189,6 +1195,12 @@ mod tests {
             std::os::unix::fs::symlink(&outside.0, lib.0.join("assets/link")).unwrap();
             assert!(export_path_in(&lib.0, "assets/link/secret").is_none());
         }
+        // A document's pictures are in either of two folders, and nowhere else.
+        let app = Lib::new("export-app");
+        std::fs::create_dir_all(app.0.join("assets")).unwrap();
+        std::fs::write(app.0.join("assets/new"), b"12").unwrap();
+        let found = |file: PathBuf| first_in([&app.0, &lib.0], &file.to_string_lossy()).is_some();
+        assert_eq!([app.0.join("assets/new"), lib.0.join("assets/good"), outside.0.join("secret")].map(found), [true, true, false]);
         assert!(read_bounded(&lib.0.join("assets/good"), 3).is_err());
         assert_eq!(read_bounded(&lib.0.join("assets/good"), 4).unwrap(), b"1234");
     }

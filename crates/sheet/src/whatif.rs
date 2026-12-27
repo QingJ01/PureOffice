@@ -571,10 +571,11 @@ pub(crate) fn strip(xml: &str) -> Option<String> {
 }
 
 /// Writing them back: on the anchor (top-left result) cell.
-pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &Workbook) {
+pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &Workbook, rows: &mut crate::cells::Rows) {
     let Some(main) = pkg.main_part() else { return };
     for (name, part) in crate::preserve::sheet_parts(pkg, &main) {
         let Some(tables) = wb.x.sheets.get(&name).map(|s| s.data_tables.clone()).filter(|t| !t.is_empty()) else { continue };
+        rows.put(pkg, &part);
         let Some(mut xml) = pkg.text(&part) else { continue };
         for dt in tables {
             let (r1, c1, r2, c2) = dt.range;

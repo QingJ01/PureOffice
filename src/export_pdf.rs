@@ -411,7 +411,7 @@ mod tests {
         use pureoffice_slides::{Shape,TextBody,Para,Run,animation::{Animation,Effect}};
         let mut p=super::Presentation::new();p.slides[0].shapes.clear();
         for (id,label) in [(2,"FINALVISIBLE"),(3,"EXITREMOVED")] {let mut s=Shape::new(id,label,"rect",(1270000,1270000*id as i64,3810000,635000));s.fill=Some(if id==2 {0x00AA00}else{0xFF0000});s.text=Some(TextBody {scale:1.,paras:vec![Para {runs:vec![Run {text:label.into(),size:Some(18.),..Default::default()}],..Default::default()}],..Default::default()});p.slides[0].shapes.push(s);}
-        let effects=vec![Animation::new(2,Effect::Fade,false),Animation::new(3,Effect::Fade,true)];let s=&mut p.slides[0];s.animations.replace(effects,&s.shapes).unwrap();
+        let effects=vec![Animation::new(2,Effect::Fade,false),Animation::new(3,Effect::Fade,true)];let s=&mut *p.slides[0];s.animations.replace(effects,&s.shapes).unwrap();
         let doc=super::slides_doc(&p);
         for render in [pureoffice_core::pdf::render,pureoffice_core::pdf_portable::render] {let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();assert!(pdf.text(0).contains("FINALVISIBLE"));assert!(!pdf.text(0).contains("EXITREMOVED"));let bm=pdf.render(0,1.).unwrap();assert!(bm.rgba.as_chunks::<4>().0.iter().any(|p|p[0]<20&&p[1]>100&&p[2]<20));assert!(!bm.rgba.as_chunks::<4>().0.iter().any(|p|p[0]>220&&p[1]<20&&p[2]<20));}
     }

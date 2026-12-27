@@ -1,0 +1,21 @@
+# Engine timings with generated samples, never published: the numbers in
+# docs/PERFORMANCE-PLAN.md and the time budgets scripts/check.py enforces.
+[package]
+name = "pureoffice_perf"
+version = "0.1.0"
+edition = "2024"
+description = "Performance measurements for PureOffice"
+license = "MIT"
+authors = ["PureOffice"]
+publish = false
+
+[dependencies]
+pureoffice_core = { path = "../core" }
+pureoffice_opc = { path = "../opc" }
+pureoffice_pdf = { path = "../pdf" }
+pureoffice_sheet = { path = "../sheet" }
+pureoffice_slides = { path = "../slides" }
+serde_json = "1.0.154"
+
+[lints]
+workspace = true

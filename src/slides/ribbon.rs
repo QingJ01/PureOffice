@@ -256,7 +256,9 @@ fn drawing_group() -> crate::ribbon::Group<SlidesView> {
     ])
 }
 
-pub fn ribbon() -> Ribbon<SlidesView> {
+pub fn ribbon() -> Rc<Ribbon<SlidesView>> { crate::ribbon::shared(build) }
+
+fn build() -> Ribbon<SlidesView> {
     let home = tab("sl-home", "开始", "Home", vec![
         group("幻灯片", "Slides", "slide_add", vec![
             Ctl::Menu { cmd: C::new("sl-new", "新建幻灯片", "New slide", "slide_add", |v, _, cx| v.new_slide(cx)).keys("⌘M"), items: layouts(), big: true },
@@ -338,7 +340,7 @@ pub fn ribbon() -> Ribbon<SlidesView> {
     ]);
     let design = tab("sl-design", "设计", "Design", vec![
         group("主题", "Themes", "color", vec![
-            Ctl::Custom { width: 8. * 62., render: Rc::new(|v: &SlidesView, _, cx| v.theme_gallery(cx)) },
+            Ctl::Custom { width: 8. * 62., shows: Rc::new(|v: &SlidesView| format!("{:?}", v.current_theme())), render: Rc::new(|v: &SlidesView, _, cx| v.theme_gallery(cx)) },
             Ctl::Col(vec![
                 Ctl::Menu { cmd: C::new("sl-theme", "主题", "Themes", "color", |v, w, cx| { let next = v.current_theme().map_or(0, |i| (i + 1) % pureoffice_slides::themes::THEMES.len()); v.apply_theme(next, w, cx) }).enabled(not_master), items: super::scheme::theme_items(), big: false },
                 Ctl::Menu { cmd: C::new("sl-colors", "颜色", "Colors", "paint_brush", |v, w, cx| v.set_color_scheme(0, w, cx)).enabled(not_master), items: super::scheme::color_items(), big: false },

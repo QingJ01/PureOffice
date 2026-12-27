@@ -24,6 +24,12 @@ for image in source.rglob("*"):
         assert target.read_bytes() == image.read_bytes(), f"Bundled guide asset is stale: {target}"
 print("Bundled guide assets match their sources")
 cargo("test", "--release", "--manifest-path", "vendor/ironcalc_base/Cargo.toml", "--locked", "--all-targets", "--target-dir", "target")
+# Its integration tests have date-dependent failures of their own, see vendor/PATCHES.md.
+cargo("test", "--release", "--manifest-path", "vendor/ironcalc/Cargo.toml", "--locked", "--lib", "--target-dir", "target")
 cargo("clippy", "--release", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings")
 # The harness build (script driver compiled in) must stay clean too.
 cargo("clippy", "--release", "--workspace", "--locked", "--all-targets", "--features", "devtools", "--", "-D", "warnings")
+# Nothing may take more than half as long again as its budget. Not on shared
+# CI machines: their speed changes from one minute to the next.
+if not os.environ.get("CI"):
+    cargo("run", "--release", "--locked", "-q", "-p", "pureoffice_perf", "--", "check")

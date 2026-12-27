@@ -8,10 +8,11 @@ use super::{
         binary_search_descending_or_greater, binary_search_descending_or_smaller,
         binary_search_or_greater, binary_search_or_smaller,
     },
+    exact_lookup::Equality,
     util::{compare_values, from_wildcard_to_regex, result_matches_regex},
 };
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum SearchMode {
     StartAtFirstItem = 1,
     StartAtLastItem = -1,
@@ -19,7 +20,7 @@ enum SearchMode {
     BinarySearchAscending = 2,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum MatchMode {
     ExactMatchSmaller = -1,
     ExactMatch = 0,
@@ -269,8 +270,27 @@ impl<'a> Model<'a> {
                         };
                         match search_mode {
                             SearchMode::StartAtFirstItem | SearchMode::StartAtLastItem => {
-                                let array = &self.prepare_array(&left, &right, is_row_vector);
-                                match linear_search(&lookup_value, array, search_mode, match_mode) {
+                                let index = if match_mode == MatchMode::ExactMatch {
+                                    self.exact_position(
+                                        &lookup_value,
+                                        &left,
+                                        &right,
+                                        Equality::Exact,
+                                        search_mode == SearchMode::StartAtLastItem,
+                                        |array| {
+                                            linear_search(
+                                                &lookup_value,
+                                                array,
+                                                search_mode,
+                                                match_mode,
+                                            )
+                                        },
+                                    )
+                                } else {
+                                    let array = &self.prepare_array(&left, &right, is_row_vector);
+                                    linear_search(&lookup_value, array, search_mode, match_mode)
+                                };
+                                match index {
                                     Some(index) => {
                                         let row_index =
                                             if is_row_vector { index as i32 } else { 0 };

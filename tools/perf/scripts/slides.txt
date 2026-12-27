@@ -1,0 +1,7 @@
+# 演示：切换幻灯片，滚动缩略图
+resize 1280 800
+wait 1500
+click 420 600
+wait 300
+bench 10 key right
+bench 10 wheel 60 500 40

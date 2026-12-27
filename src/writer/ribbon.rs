@@ -179,7 +179,9 @@ fn heading(id: &'static str, zh: &'static str, en: &'static str, level: Option<u
     C::new(id, zh, en, level.map_or("text_paragraph", crate::fluent::heading_icon), move |v, _, cx| v.set_heading(level, cx))
 }
 
-pub fn ribbon() -> Ribbon<WriterView> {
+pub fn ribbon() -> Rc<Ribbon<WriterView>> { crate::ribbon::shared(build) }
+
+fn build() -> Ribbon<WriterView> {
     let home = tab("tab-start", "开始", "Home", vec![
         group("剪贴板", "Clipboard", "clipboard_paste", vec![
             Ctl::Big(C::new("rb-paste", "粘贴", "Paste", "clipboard_paste", |v, _, cx| v.paste(cx)).keys("⌘V")),
@@ -237,7 +239,10 @@ pub fn ribbon() -> Ribbon<WriterView> {
         group("段落", "Paragraph", "text_paragraph", vec![Ctl::Col(vec![
             Ctl::Row(vec![
                 Ctl::Icon(C::new("rb-bullet", "项目符号", "Bullets", "text_bullet_list_ltr", |v, _, cx| v.set_list(0, cx))),
-                Ctl::Icon(C::new("rb-num", "编号", "Numbering", "text_number_list_ltr", |v, _, cx| v.set_list(1, cx))),
+                Ctl::Menu { cmd: C::new("rb-num", "编号", "Numbering", "text_number_list_ltr", |v, _, cx| v.set_list(1, cx)), items: fixed(vec![
+                    Item::new("继续编号", "Continue numbering", Some("text_number_list_ltr"), |v: &mut WriterView, _, cx| v.continue_numbering(cx)),
+                    Item::new("重新开始编号", "Restart numbering", Some("text_number_format"), |v: &mut WriterView, _, cx| v.restart_numbering(cx)),
+                ]), big: false },
                 Ctl::Icon(C::new("rb-multi", "多级列表", "Multilevel list", "text_bullet_list_square", |v, _, cx| v.set_list(3, cx))),
                 Ctl::Icon(C::new("rb-todo", "待办", "Checklist", "checkmark_square", |v, _, cx| v.set_list(2, cx))),
                 Ctl::Icon(C::new("rb-out", "减少缩进", "Decrease indent", "text_indent_decrease_ltr", |v, _, cx| v.indent(true, cx))),
@@ -348,7 +353,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Menu { cmd: C::new("rb-watermark", "水印", "Watermark", "text_t", |v, _, cx| v.open_ribbon_menu("rb-watermark", cx)), items: watermark_menu(), big: true },
             Ctl::Big(C::new("rb-page-borders", "页面边框", "Page borders", "border_outside", |v, w, cx| v.open_page_borders(w, cx))),
         ]),
-        group("当前", "Current", "document", vec![Ctl::Custom { width: 160., render: Rc::new(|v: &WriterView, _, _| div().w(px(160.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(v.page_setup().summary()).into_any_element()) }]),
+        group("当前", "Current", "document", vec![Ctl::Custom { width: 160., shows: Rc::new(|v: &WriterView| v.page_setup().summary()), render: Rc::new(|v: &WriterView, _, _| div().w(px(160.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(v.page_setup().summary()).into_any_element()) }]),
     ]);
     let refs = tab("tab-references", "引用", "References", vec![
         group("目录", "Table of contents", "text_bullet_list_square", vec![
@@ -388,7 +393,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Col(vec![
                 Ctl::Small(C::new("rb-mm-prev", "上一条", "Previous record", "position_backward", |v, _, cx| v.merge_step(-1, cx))),
                 Ctl::Small(C::new("rb-mm-next", "下一条", "Next record", "position_forward", |v, _, cx| v.merge_step(1, cx))),
-                Ctl::Custom { width: 72., render: std::rc::Rc::new(|v: &WriterView, _, _| div().h(px(22.)).px(px(6.)).flex().items_center().text_size(px(11.)).text_color(crate::fluent::text_secondary()).child(v.merge_label()).into_any_element()) },
+                Ctl::Custom { width: 72., shows: Rc::new(|v: &WriterView| v.merge_label()), render: std::rc::Rc::new(|v: &WriterView, _, _| div().h(px(22.)).px(px(6.)).flex().items_center().text_size(px(11.)).text_color(crate::fluent::text_secondary()).child(v.merge_label()).into_any_element()) },
             ]),
         ]),
         group("完成", "Finish", "document_text", vec![Ctl::Big(C::new("rb-mm-finish", "合并到新文档…", "Merge to new document…", "document_text", |v, w, cx| v.finish_merge(w, cx)))]),

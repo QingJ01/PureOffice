@@ -9,6 +9,8 @@
 //!   pick <path>[|<path>...] (answers the next file dialog instead of showing it)
 //! For profiling: bench <n> <step> (runs the step n times, drawing a frame
 //!   synchronously after each, and prints step / frame / editor-render times) |
+//!   blocks <ms> (like wait, and prints how long the main thread was busy at
+//!   most: what a background task still costs the window) |
 //!   wheel x y dy [dx] (one scroll-wheel event; dx: sideways component).
 //! Shell shots: backstage [off] | about [off] (the 文件 button and the native
 //!   menu items are outside the harness's reach).
@@ -116,17 +118,25 @@ pub fn start(window: &mut Window, cx: &mut App) {
         // Only leading whitespace is insignificant: `type ab ` types a trailing space.
         for line in script.lines().map(str::trim_start).filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
             let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
-            if cmd == "wait" {
+            if cmd == "wait" || cmd == "blocks" {
                 // Draw invalidated frames ourselves: the display link stops
                 // while the screen is locked, and nothing would render.
                 let end = Instant::now() + Duration::from_millis(rest.trim().parse().unwrap_or(100));
+                let mut late = vec![];
                 while Instant::now() < end {
-                    cx.background_executor().timer(Duration::from_millis(16).min(end - Instant::now())).await;
+                    let (asked, from) = (Duration::from_millis(16).min(end - Instant::now()), Instant::now());
+                    cx.background_executor().timer(asked).await;
                     let _ = handle.update(cx, |_, window, cx| {
                         if window.needs_draw() {
                             window.draw(cx).clear();
                         }
                     });
+                    late.push(from.elapsed().saturating_sub(asked).as_secs_f64() * 1e3);
+                }
+                if cmd == "blocks" {
+                    late.sort_by(|a, b| b.total_cmp(a));
+                    late.truncate(3);
+                    eprintln!("bench blocks {}: longest {late:.1?} ms", rest.trim());
                 }
                 continue;
             }
@@ -145,17 +155,21 @@ pub fn start(window: &mut Window, cx: &mut App) {
                 let (n, step) = rest.trim().split_once(' ').unwrap_or((rest.trim(), "noop"));
                 let (scmd, srest) = step.split_once(' ').unwrap_or((step, ""));
                 let mut samples = vec![];
-                for _ in 0..n.parse().unwrap_or(20) {
+                for i in 0..n.parse().unwrap_or(20) {
+                    // Not after the last one: `blocks` is to see what that has set off.
+                    if i > 0 { cx.background_executor().timer(Duration::from_millis(10)).await; }
+                    // In an update of its own: what the step's events set off, such as
+                    // a cell being committed, runs when the update ends.
+                    let t0 = Instant::now();
+                    let _ = handle.update(cx, |_, window, cx| run(scmd, srest, window, cx));
+                    let step = t0.elapsed();
                     let _ = handle.update(cx, |_, window, cx| {
-                        let t0 = Instant::now();
-                        run(scmd, srest, window, cx);
-                        let t1 = Instant::now();
                         RENDER_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+                        let t1 = Instant::now();
                         window.draw(cx).clear();
                         let render = RENDER_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
-                        samples.push(((t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3, render));
+                        samples.push((step.as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3, render));
                     });
-                    cx.background_executor().timer(Duration::from_millis(10)).await;
                 }
                 let stat = |f: fn(&(f64, f64, f64)) -> f64| {
                     let mut v: Vec<f64> = samples.iter().map(f).collect();
@@ -815,17 +829,17 @@ fn run(cmd: &str, rest: &str, window: &mut Window, cx: &mut App) {
                 window.dispatch_keystroke(ks, cx);
             }
         }
-        // `clip html|text <file>`: what the next paste reads instead of the
-        // system clipboard (`clip text` with HTML keeps its plain fallback).
+        // `clip html|text|rtf|image <file>`: what the next paste reads instead of
+        // the system clipboard (`clip text` with HTML keeps its plain fallback).
         "clip" => {
             let (kind, path) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
-            let body = std::fs::read_to_string(path.trim()).unwrap_or_default();
-            let mut fake = crate::clipboard::FAKE_CLIPBOARD.lock().unwrap();
-            let cur = fake.take().unwrap_or((None, String::new()));
-            *fake = Some(match kind {
-                "html" => (Some(body), cur.1),
-                _ => (cur.0, body),
-            });
+            let bytes = std::fs::read(path.trim()).unwrap_or_default();
+            crate::clipboard::stand_in(|clip| match kind {
+                "html" => clip.html = Some(String::from_utf8_lossy(&bytes).into_owned()),
+                "rtf" => clip.rtf = Some(bytes),
+                "image" => clip.images = vec![gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)],
+                _ => clip.text = Some(String::from_utf8_lossy(&bytes).into_owned()),
+            }, cx);
         }
         "pick" => *PICK.lock().unwrap() = Some(rest.trim().split('|').map(std::path::PathBuf::from).collect()),
         // `deskshot name margin`: the window as it sits on screen, with

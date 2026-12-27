@@ -10,17 +10,18 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
+        // pureoffice: as i64 numbers from 10^19 on are all the same
         let n = match self.get_number(&args[0], cell) {
-            Ok(v) => v.floor() as i64,
+            Ok(v) => v.floor(),
             Err(e) => return e,
         };
 
         let k = match self.get_number(&args[1], cell) {
-            Ok(v) => v.floor() as i64,
+            Ok(v) => v.floor(),
             Err(e) => return e,
         };
 
-        if n < 0 || k < 0 || k > n {
+        if n < 0.0 || k < 0.0 || k > n {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -29,7 +30,14 @@ impl<'a> Model<'a> {
         }
 
         // n * (n-1) * ... * (n-k+1)
-        let result = ((n - k + 1)..=n).map(|i| i as f64).product::<f64>();
+        // pureoffice: not all k of them, it is infinite after 171 at the latest
+        let first = n - k + 1.0;
+        let mut result = 1.0;
+        let mut i = 0.0;
+        while i < k && result < f64::INFINITY {
+            result *= first + i;
+            i += 1.0;
+        }
         CalcResult::Number(result)
     }
 
@@ -44,16 +52,16 @@ impl<'a> Model<'a> {
         }
 
         let n = match self.get_number(&args[0], cell) {
-            Ok(v) => v.floor() as i64,
+            Ok(v) => v.floor(),
             Err(e) => return e,
         };
 
         let k = match self.get_number(&args[1], cell) {
-            Ok(v) => v.floor() as i64,
+            Ok(v) => v.floor(),
             Err(e) => return e,
         };
 
-        if n < 0 || k < 0 {
+        if n < 0.0 || k < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -61,7 +69,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let result = (n as f64).powf(k as f64);
+        let result = n.powf(k);
         CalcResult::Number(result)
     }
 }

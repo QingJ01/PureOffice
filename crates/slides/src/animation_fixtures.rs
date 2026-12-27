@@ -52,7 +52,7 @@ fn independent_standard_timing_reads_order_delays_and_preserves_opaque() {
     assert!(!p.slides[1].animations.editable());assert!(p.slides[1].animations.warnings.iter().any(|w|w.contains("Motion paths")));assert!(p.slides[1].animations.warnings.iter().any(|w|w.contains("Repeat")));
     let saved=Package::read(&p.save().unwrap()).unwrap();for i in 1..=2 {let part=format!("ppt/slides/slide{i}.xml");assert_eq!(saved.get(&part),original.get(&part));}
     let before=timing_part(&original,&p.slides[1].part);p.slides[1].shapes[0].fill=Some(0xFF0000);p.slides[1].shapes[0].dirty=true;p.slides[1].dirty=true;let saved=Package::read(&p.save().unwrap()).unwrap();assert_eq!(timing_part(&saved,&p.slides[1].part),before);
-    let s=&mut p.slides[1];assert!(s.animations.replace(vec![],&s.shapes).is_err());assert!(p.compatibility_report(FileKind::Pptx).has("slides.animations"));
+    let s=&mut *p.slides[1];assert!(s.animations.replace(vec![],&s.shapes).is_err());assert!(p.compatibility_report(FileKind::Pptx).has("slides.animations"));
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn every_supported_effect_direction_and_trigger_roundtrips() {
         if !matches!(effect,Effect::Fly|Effect::Wipe)&&dir!=Direction::Left {continue;}
         for trigger in [Trigger::Click,Trigger::WithPrevious,Trigger::AfterPrevious] {let mut a=Animation::new(2,effect,exit);a.direction=dir;a.trigger=trigger;a.duration_ms=if effects.len()%2==0 {125}else{0};a.delay_ms=23;effects.push(a);}
     }}}
-    let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();let mut q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[0].animations.editable(),"{:?}",q.slides[0].animations.warnings);assert_eq!(q.slides[0].animations.effects,effects);assert_eq!(Presentation::open(&q.save().unwrap()).unwrap().slides[0].animations.effects,effects);
+    let s=&mut *p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();let mut q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[0].animations.editable(),"{:?}",q.slides[0].animations.warnings);assert_eq!(q.slides[0].animations.effects,effects);assert_eq!(Presentation::open(&q.save().unwrap()).unwrap().slides[0].animations.effects,effects);
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn emphasis_effects_and_motion_paths_roundtrip() {
     effects[3].amount=0.5;effects[5].amount = -180.;effects[7].amount=0.25;effects[9].color=0x00B050;
     for i in 0..animation::motion_presets().len() {effects.push(Animation::motion(3,i));}
     let mut custom=Animation::new(3,Effect::Path,false);custom.path=vec![(0.,0.),(0.1,-0.05),(0.125,0.3)];custom.accel=50_000;custom.decel=50_000;custom.duration_ms=1500;effects.push(custom);
-    let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();
+    let s=&mut *p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();
     let mut q=Presentation::open(&p.save().unwrap()).unwrap();
     assert!(q.slides[0].animations.editable(),"{:?}",q.slides[0].animations.warnings);assert_eq!(q.slides[0].animations.effects,effects);
     let xml=q.pkg.text(&q.slides[0].part).unwrap();
@@ -133,7 +133,7 @@ fn recovery_record_preserves_modeled_animation_and_opaque_timing() {
             let mut a=Animation::new([2,3,4,5][effects.len()%4],effect,exit);a.direction=dir;a.trigger=trigger;a.duration_ms=if effects.len()%2==0 {0}else{125};a.delay_ms=(effects.len()%7) as u32*23;effects.push(a);
         }
     }}}
-    let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();
+    let s=&mut *p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();
     let duplicate=p.duplicate_slide(0);let duplicate_effects=p.slides[duplicate].animations.effects.clone();
     assert_eq!(duplicate_effects.len(),effects.len());
     for (old,new) in effects.iter().zip(&duplicate_effects) {

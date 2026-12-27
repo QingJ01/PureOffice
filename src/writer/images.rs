@@ -4,7 +4,7 @@
 //! caption line under the image, and the insert flow (`pick_image` on
 //! `WriterView`, files copied into the library's `assets/`).
 //!
-//! Cell images stay placeholders (table cells paint plain text for now).
+//! In a table cell they are drawn as wide as the cell (`layout::is_box`).
 
 use super::layout;
 use crate::editor::image::PictureExt;
@@ -311,6 +311,8 @@ pub fn image_el(view: &super::WriterView, block: &Block, placed: &layout::Placed
                 .relative()
                 .w(px(dw))
                 .child(content)
+                // New or deleted: a frame around it.
+                .children(super::layout::block_tint(block).map(|tint| div().absolute().top_0().left_0().w(px(dw)).h(px(dh)).border_2().border_color(tint)))
                 .children(caption_el)
                 .child(
                     canvas(

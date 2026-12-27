@@ -18,9 +18,9 @@ devtools = []
 
 # `pureoffice_core` is the GPUI-free document engine; plain `cargo test` covers both.
 [workspace]
-members = ["crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides", "crates/spell"]
+members = ["crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides", "crates/spell", "crates/perf"]
 default-members = [".", "crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides", "crates/spell"]
-exclude = ["vendor/ironcalc_base"]
+exclude = ["vendor/ironcalc", "vendor/ironcalc_base"]
 
 [dependencies]
 pureoffice_core = { path = "crates/core" }
@@ -78,6 +78,7 @@ gpui = { path = "vendor/gpui" }
 taffy = { path = "vendor/taffy" }
 xattr = { path = "vendor/xattr" }
 calamine = { path = "vendor/calamine" }
+ironcalc = { path = "vendor/ironcalc" }
 ironcalc_base = { path = "vendor/ironcalc_base" }
 
 # `objc`'s msg_send! checks `feature = "cargo-clippy"`, which rustc no longer

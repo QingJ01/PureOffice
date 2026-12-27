@@ -6,7 +6,9 @@ Corporation, MIT License (assets/fluent/LICENSE-fluentui).
 
 The spreadsheet engine uses IronCalc (MIT OR Apache-2.0) and calamine 0.38.0
 (MIT, `vendor/calamine/LICENSE-MIT.md`) as Cargo dependencies. Calamine is
-vendored with a local BIFF8 formula reference-decoding patch.
+vendored with a local BIFF8 formula reference-decoding patch. IronCalc is
+vendored with local changes listed in vendor/PATCHES.md (`vendor/ironcalc/`,
+`vendor/ironcalc_base/`, each with its LICENSE-MIT and LICENSE-Apache-2.0).
 
 crates/slides/assets/empty.ppt — the blank presentation from Apache POI
 (https://poi.apache.org), Apache License 2.0; the .ppt writer starts from it.

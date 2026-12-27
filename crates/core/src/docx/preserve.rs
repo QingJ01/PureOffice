@@ -31,9 +31,9 @@ pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package
     for (part,bytes) in &fresh.parts {
         if part.ends_with(".rels") { continue; }
         let target=if part==&main { old_main.clone() }
-        else if original.get(part).is_none_or(|old|old==bytes) { part.clone() }
-        else { (1..).map(|n|format!("pureoffice{n}/{part}")).find(|p|out.get(p).is_none_or(|old|old==bytes)).ok_or("No free package part")? };
-        out.put(&target,bytes.clone(),fresh.content_types.of(part)); names.insert(part.clone(),target);
+        else if original.get(part).is_none_or(|old|old==**bytes) { part.clone() }
+        else { (1..).map(|n|format!("pureoffice{n}/{part}")).find(|p|out.get(p).is_none_or(|old|old==**bytes)).ok_or("No free package part")? };
+        out.put(&target,bytes.to_vec(),fresh.content_types.of(part)); names.insert(part.clone(),target);
     }
     // Original raw fragments still use their original relationship IDs. The
     // writer allocated new IDs, so both sets remain unambiguous.
@@ -482,8 +482,8 @@ mod tests {
             for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
             let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
             let story = |hf: &crate::page::HeaderFooter| (hf.text.clone(), hf.page_number, hf.align.clone(), hf.images.iter().map(|image| {
-                // The legacy VML source has no modeled extent; export/reimport uses its 24×24 fallback.
-                (image.offset, image.src.clone(), image.width.unwrap_or(24.), image.height.unwrap_or(24.), image.crop)
+                // The legacy VML source has no modeled extent; export writes the picture's own 1×1.
+                (image.offset, image.src.clone(), image.width.unwrap_or(1.), image.height.unwrap_or(1.), image.crop)
             }).collect::<Vec<_>>());
             let before:Vec<_>=recovered.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((story(&setup.header),story(&setup.footer))),_=>None }).collect();
             let after:Vec<_>=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((story(&setup.header),story(&setup.footer))),_=>None }).collect();

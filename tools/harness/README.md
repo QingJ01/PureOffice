@@ -40,7 +40,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 | `wheel x y dy [dx]` | 一次滚轮事件；可选的 `dx` 是横向分量（模拟触控板），正数露出右边的内容 |
 | `shot <名字>` / `burst <名字> n` | 截图；连拍 n 张，间隔约 8ms |
 | `mark <文字>` / `commit <文字>` | 输入法组合文字 / 提交 |
-| `clip html|text <文件>` | 设置模拟剪贴板的内容，之后的 `key cmd-v` 粘贴它 |
+| `clip html|text|rtf|image <文件>` | 设置模拟剪贴板的内容（图片用 PNG），之后的 `key cmd-v` 粘贴它。脚本里的 `key cmd-c` / `cmd-x` 也只写进模拟剪贴板 |
 | `pick <路径>[|<路径>…]` | 预先回答下一次打开 / 保存对话框，不弹出系统面板 |
 | `backstage [off]` / `about [off]` | 打开外壳的 Backstage 页 / 关于卡片（「文件」按钮和原生菜单项在脚本够不到的地方） |
 | `writer-pick-image` | 走「插入 → 图片」插入上一条 `pick` 的文件（writer 根视图） |
@@ -56,6 +56,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 | `place x y` | 把窗口左上角放到主屏幕的 (x, y)，浮在其它窗口上（配合 `FDL_NOPARK` 拍桌面截图） |
 | `deskshot <名字> [边距]` | 连同窗口下面的内容截图，四周多留「边距」pt（默认 48）。窗口下面先用 `guides/backdrop.swift` 铺一张壁纸，见 `guides/shots.sh` |
 | `bench <n> <命令>` | 把一条命令跑 n 次，每次同步画一帧，输出耗时 |
+| `blocks <ms>` | 同 `wait`，结束时输出主线程最长的三次停顿，用来测后台任务还卡不卡界面 |
 | `record <文件.mp4>` / `record stop` / `glide` / `scroll` / `caption` | 录制演示视频 |
 | `activate` | 让窗口成为 key window。**会抢焦点，一般不要用** |
 | `quit` | 退出（`run.py` 会自动在末尾追加） |
@@ -63,6 +64,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 环境变量：
 
 - `FDL_SHOTS`：截图目录（`run.py` 已设好）；
+- `FDL_OPEN`：启动时打开的文档，`run.py` 先把它复制到工作目录；
 - `FDL_TRACE`：输出事件跟踪；
 - `FDL_NOPARK`：不把窗口挪到屏幕外；
 - `FDL_WINDOW_CAPTURE`：改用窗口服务器截图，截图里带系统画的红绿灯；

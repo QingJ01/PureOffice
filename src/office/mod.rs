@@ -12,6 +12,7 @@
 //! `OfficeWindow`, actions `NewDoc, OpenDoc, OpenFile, SaveDoc,
 //! PrevTab, NextTab, CloseTab, ImportDocx, ExportPdf, …`.
 
+mod backup;
 mod chrome;
 mod focus;
 pub(crate) use focus::{restore_editor_focus,restore_editor_focus_if_orphaned};
@@ -19,6 +20,8 @@ mod handle;
 pub use handle::{Doc, DocHandle};
 #[allow(unused_imports)]
 pub use handle::open_doc;
+mod opening;
+mod strip;
 #[allow(dead_code)]
 mod stub;
 #[allow(unused_imports)]
@@ -252,11 +255,24 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Paths handed to the app outside a running window (Finder open, second
 /// instance): `main.rs` pushes them here, the next `OfficeWindow` drains.
+#[cfg(not(test))]
 static PENDING_OPEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+// A test's own: the window of another test must not take its file.
+#[cfg(test)]
+thread_local!(static PENDING_OPEN: std::sync::Mutex<Vec<PathBuf>> = const { std::sync::Mutex::new(Vec::new()) });
+
+fn pending_open<R>(f: impl FnOnce(&mut Vec<PathBuf>) -> R) -> R {
+    let f = |list: &std::sync::Mutex<Vec<PathBuf>>| f(&mut list.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(not(test))]
+    return f(&PENDING_OPEN);
+    #[cfg(test)]
+    PENDING_OPEN.with(f)
+}
+
 
 /// Queue a file path the next `OfficeWindow` opens as a tab.
 pub fn push_open(path: PathBuf) {
-    PENDING_OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+    pending_open(|list| list.push(path));
 }
 
 /// What a new document tab opens from.
@@ -381,8 +397,10 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn recovery_sensitive(&self, cx: &App) -> bool { self.encrypted(cx) }
     /// Set or clear (None) the open password used by the next save.
     fn set_password(&mut self, _password: Option<String>, _cx: &mut Context<Self>) {}
+    /// Its side of saving in the background.
+    fn saver(&self) -> Option<&crate::saving::Saver> { None }
     /// 保存 ⌘S. `as_copy` forces a new file (另存为). The view owns the save
-    /// prompt; emit [`DocViewEvent::Saved`] on success.
+    /// prompt; [`DocViewEvent::Saved`] follows once the file is written.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>);
     /// Menu/toolbar commands the shell does not handle itself. Defaults to
     /// a no-op so the stub can ignore the format/view menus.
@@ -398,9 +416,13 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn ribbon(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
     }
-    /// A serialised snapshot for [`recovery_dir`]; `None` means "this view
-    /// cannot be backed up" (the tab still works).
-    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+    /// Its size, and what it shows as a number: the window draws it again only
+    /// when that changes. `None` without a Ribbon.
+    fn ribbon_look(&mut self) -> Option<crate::ribbon::Look> { None }
+    /// A copy of the document for [`recovery_dir`], to be serialised on
+    /// another thread: only clone here. `None` means "this view cannot be
+    /// backed up" (the tab still works).
+    fn backup_snapshot(&self, _cx: &App) -> Option<Snapshot> {
         None
     }
     /// The format of [`DocView::backup_snapshot`] (picks the component on
@@ -427,9 +449,11 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn kind_label(&self, _cx: &App) -> &'static str {
         "DOCX"
     }
-    /// 保存状态 line (`已保存` / `有未保存的修改` / `尚未保存为文件`).
+    /// 保存状态 line (`正在保存…` / `已保存` / `有未保存的修改` / `尚未保存为文件`).
     fn save_state(&self, cx: &App) -> SharedString {
-        if self.dirty(cx) {
+        if self.saver().is_some_and(|s| s.running()) {
+            crate::settings::tr("正在保存…", "Saving…").into()
+        } else if self.dirty(cx) {
             crate::settings::tr("有未保存的修改", "Unsaved changes").into()
         } else if self.path().is_none() {
             crate::settings::tr("尚未保存为文件", "Not saved to a file yet").into()
@@ -519,6 +543,8 @@ pub struct RecentDoc {
 }
 
 pub use pureoffice_core::recovery::BackupMeta;
+pub use backup::Snapshot;
+use backup::discard as discard_backup;
 
 /// The app-private data directory (`~/Library/Application Support/PureOffice`).
 #[cfg(test)]
@@ -576,18 +602,6 @@ pub fn push_recent(path: &PathBuf) {
 /// All recoverable backups, newest first.
 pub fn backups() -> Vec<BackupMeta> {
     pureoffice_core::recovery::list(&recovery_dir())
-}
-
-/// Write (or rewrite) the backup pair for a tab. `bytes` is the view's
-/// [`DocView::backup_snapshot`].
-fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, kind: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    let meta = BackupMeta { id: id.into(), title: title.into(), path: path.cloned(), saved_at: crate::time::now(), kind: kind.into() };
-    pureoffice_core::recovery::write(&recovery_dir(), &meta, bytes)
-}
-
-/// Drop a backup pair (restored, or its document was saved).
-fn discard_backup(id: &str) -> anyhow::Result<()> {
-    pureoffice_core::recovery::discard(&recovery_dir(), id).map_err(Into::into)
 }
 
 /// A template tile on the start page. `thumb` picks the skeleton pattern,
@@ -650,7 +664,19 @@ struct Tab {
     _sub: Subscription,
 }
 
+impl Tab {
+    /// The tab has changes a recovery copy may hold (protected ones may not:
+    /// the copies are plain files).
+    fn wants_backup(&self, cx: &App) -> bool { !self.view.recovery_sensitive(cx) && self.view.dirty(cx) }
+
+    fn backup(&self, cx: &App) -> backup::Copy {
+        let d = &self.view;
+        backup::Copy::new(&self.backup_id, &d.title(cx), d.path(cx), d.backup_ext(cx), d.backup_snapshot(cx))
+    }
+}
+
 /// A snapshot of the focused tab's status bar fields.
+#[derive(Hash)]
 pub struct StatusLine {
     pub items: Vec<SharedString>,
     pub kind: &'static str,
@@ -728,32 +754,12 @@ struct Protect {
     _subs: [Subscription; 2],
 }
 
-#[derive(Default)]
-struct OpenRequests {
-    generation: u64,
-    paths: VecDeque<PathBuf>,
-}
-
-impl OpenRequests {
-    fn replace(&mut self, paths: impl IntoIterator<Item=PathBuf>) -> u64 {
-        self.generation=self.generation.wrapping_add(1);
-        self.paths=paths.into_iter().collect();
-        self.generation
-    }
-
-    fn invalidate(&mut self) {
-        self.generation=self.generation.wrapping_add(1);
-        self.paths.clear();
-    }
-
-    fn is_current(&self,generation:u64)->bool { self.generation==generation }
-}
-
 pub struct OfficeWindow {
     unlock: Option<Unlock>,
     unlock_generation: u64,
-    open_requests: OpenRequests,
-    open_probe_cancelled: Option<Arc<AtomicBool>>,
+    /// The file being read, and those that open after it.
+    opening: Option<opening::Opening>,
+    open_queue: VecDeque<PathBuf>,
     protect: Option<Protect>,
     focus: FocusHandle,
     /// `None` = 首页.
@@ -766,6 +772,10 @@ pub struct OfficeWindow {
     scroll: ScrollHandle,
     /// Bounded interval: continuous typing must not postpone recovery.
     backup_task: Option<Task<()>>,
+    /// The automatic backup that is being written.
+    backup_writing: Option<Task<()>>,
+    /// Reading `backup_list` again after it.
+    backup_listing: Option<Task<()>>,
     toast: RefCell<Option<(SharedString, Instant)>>,
     toast_hovered: bool,
     toast_generation: u64,
@@ -784,6 +794,9 @@ pub struct OfficeWindow {
     tab_scroll: ScrollHandle,
     tab_shown: (Option<usize>, usize, i32),
     tab_follow: u8,
+    strips: strip::Strips,
+    /// What the status bar shows in this frame.
+    status_line: Option<StatusLine>,
     /// The title bar's ＋ menu is open.
     new_menu: bool,
     /// 文件 → Backstage over the active document.
@@ -836,6 +849,8 @@ impl OfficeWindow {
             backup_list: backups(),
             scroll: ScrollHandle::new(),
             backup_task: None,
+            backup_writing: None,
+            backup_listing: None,
             toast: RefCell::new(None),
             toast_hovered: false,
             toast_generation: 0,
@@ -848,8 +863,8 @@ impl OfficeWindow {
             confirm_close: None,
             unlock: None,
             unlock_generation: 0,
-            open_requests: OpenRequests::default(),
-            open_probe_cancelled: None,
+            opening: None,
+            open_queue: VecDeque::new(),
             protect: None,
             about: false,
             shortcuts: false,
@@ -862,6 +877,8 @@ impl OfficeWindow {
             search,
             search_ix: 0,
             _search_sub: search_sub,
+            strips: strip::Strips::new(cx),
+            status_line: None,
             #[cfg(test)]
             shell_zoom_samples: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -876,18 +893,9 @@ impl OfficeWindow {
         window.focus(&this.focus);
         let close_guard=cx.weak_entity();
         window.on_window_should_close(cx,move |window,app| {
-            close_guard.update(app,|office,cx| {
-                if office.tabs.iter().any(|tab|tab.view.pending_editor_close(window,cx)) { return false; }
-                let dirty=office.tabs.iter().any(|t|t.view.dirty(cx));
-                let backup_ready=dirty||office.write_backup_now(cx);
-                match window_close_decision(dirty,backup_ready) {
-                    QuitGuardDecision::Allow=>true,
-                    QuitGuardDecision::Confirm=>{office.confirm_window_close=true;cx.notify();false},
-                    QuitGuardDecision::Block=>false,
-                }
-            }).unwrap_or(true)
+            close_guard.update(app,|office,cx|office.may_close(window,cx)).unwrap_or(true)
         });
-        let pending = std::mem::take(&mut *PENDING_OPEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let pending = pending_open(std::mem::take);
         this.open_paths(pending, window, cx);
         this
     }
@@ -900,60 +908,6 @@ impl OfficeWindow {
 
     // ---------- public API (office-plan wires these into main.rs) ----------
 
-    /// Open a file as a tab (Finder open, 最近使用, 打开…). Existing tabs
-    /// for the same path activate instead of duplicating.
-    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_paths(vec![path],window,cx);
-    }
-
-    fn open_paths(&mut self,paths:Vec<PathBuf>,window:&mut Window,cx:&mut Context<Self>) {
-        self.cancel_open_requests();
-        self.open_requests.replace(paths);
-        self.open_next(window,cx);
-    }
-
-    fn open_next(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        if self.unlock.is_some()||self.open_probe_cancelled.is_some() { return; }
-        while let Some(path)=self.open_requests.paths.pop_front() {
-            if let Some(ix)=self.tabs.iter().position(|t|t.view.path(cx).as_ref()==Some(&path)) {
-                self.switch_tab(ix,window,cx);
-                continue;
-            }
-            match crate::crypt::has_cfb_signature(&path) {
-                Ok(true) => {
-                    let generation=self.open_requests.generation;
-                    let probe_path=path.clone();
-                    let cancelled=Arc::new(AtomicBool::new(false));
-                    self.open_probe_cancelled=Some(cancelled.clone());
-                    let task=cx.background_executor().spawn(async move { crate::crypt::encrypted_candidate_cancellable(&probe_path,&cancelled) });
-                    cx.spawn_in(window,async move |this,cx| {
-                        let result=task.await;
-                        let _=this.update_in(cx,|w,window,cx| {
-                            if !w.open_requests.is_current(generation) { return; }
-                            w.open_probe_cancelled=None;
-                            match result {
-                                Ok(Some(source))=>w.ask_password(path,source,window,cx),
-                                Ok(None)=>{w.open_plain_path(path,window,cx);w.open_next(window,cx);},
-                                Err(e)=>{w.show_toast(crate::localized_format!("无法打开文件：{}","Cannot open file: {}",e).into(),cx);w.open_next(window,cx);}
-                            }
-                        });
-                    }).detach();
-                    return;
-                }
-                Ok(false)=>self.open_plain_path(path,window,cx),
-                Err(e)=>self.show_toast(crate::localized_format!("无法打开文件：{}","Cannot open file: {}",e).into(),cx),
-            }
-        }
-    }
-
-    fn open_plain_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.add_tab(DocOpen::File(path.clone()), window, cx) {
-            push_recent(&path);
-            self.recent = recent_docs();
-            cx.notify();
-        }
-    }
-
     fn password_field(window: &mut Window, cx: &mut Context<Self>, placeholder: &'static str) -> Entity<crate::input::TextField> {
         let f = cx.new(|cx| {
             let mut f = crate::input::TextField::new(placeholder, cx);
@@ -962,15 +916,6 @@ impl OfficeWindow {
         });
         window.focus(&f.focus_handle(cx));
         f
-    }
-
-    fn cancel_open_requests(&mut self) {
-        self.open_requests.invalidate();
-        if let Some(u) = self.unlock.take() { u.cancelled.store(true, Ordering::Relaxed); }
-        self.unlock_generation = self.unlock_generation.wrapping_add(1);
-        if let Some(cancelled)=self.open_probe_cancelled.take() {
-            cancelled.store(true,Ordering::Relaxed);
-        }
     }
 
     fn cancel_unlock_and_continue(&mut self,window:&mut Window,cx:&mut Context<Self>) {
@@ -1016,7 +961,7 @@ impl OfficeWindow {
     fn unlock_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(u) = &mut self.unlock else { return };
         if u.busy { return; }
-        let path = u.path.clone();
+        let (path, file) = (u.path.clone(), u.path.clone());
         let password = u.field.read(cx).text.clone();
         let bytes = u.source.bytes.clone();
         let origin = u.source.identity.clone();
@@ -1029,23 +974,23 @@ impl OfficeWindow {
             let plain = pureoffice_opc::crypto::decrypt_cancellable(&bytes, &password, &cancelled)?;
             let kind = pureoffice_opc::sniff(&plain, "");
             let family = decrypted_family(kind)?;
-            Ok::<_, pureoffice_opc::crypto::CryptoError>((plain, kind, family, origin))
+            Ok::<_, pureoffice_opc::crypto::CryptoError>(opening::load(DocOpen::DecryptedFile { path: file, bytes: Arc::new(plain), kind, family, origin, fingerprint }))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |w, window, cx| {
                 if w.unlock.as_ref().is_none_or(|u| u.request_id != request_id) { return; }
                 match result {
-                    Ok((plain, kind, family, origin)) => {
-                        if w.add_tab(DocOpen::DecryptedFile { path: path.clone(), bytes: Arc::new(plain), kind, family, origin, fingerprint }, window, cx) {
-                            w.unlock = None;
-                            push_recent(&path);
-                            w.recent = recent_docs();
-                            cx.notify();
-                            w.open_next(window,cx);
-                        } else {
-                            w.cancel_unlock_and_continue(window,cx);
-                        }
+                    Ok(Ok(loaded)) => {
+                        w.add_loaded(loaded, window, cx);
+                        w.unlock = None;
+                        w.note_recent(&path);
+                        cx.notify();
+                        w.open_next(window,cx);
+                    }
+                    Ok(Err(e)) => {
+                        w.show_toast(e.into(), cx);
+                        w.cancel_unlock_and_continue(window,cx);
                     }
                     Err(pureoffice_opc::crypto::CryptoError::Cancelled) => {}
                     Err(e) => {
@@ -1221,7 +1166,7 @@ impl OfficeWindow {
         if ix >= self.tabs.len() {
             return;
         }
-        if self.tabs[ix].view.dirty(cx) && !self.write_backup_now(cx) { return; }
+        if self.tabs[ix].view.dirty(cx) && !self.back_up(cx) { return; }
         self.active = Some(ix);
         self.backstage = false;
         let handle = self.tabs[ix].view.focus_handle(cx);
@@ -1257,6 +1202,12 @@ impl OfficeWindow {
             return;
         }
         if self.tabs[ix].view.pending_editor_close(window,cx) { return; }
+        let id=self.tabs[ix].backup_id.clone();
+        if self.after_save(ix,window,cx,move |w,saved,window,cx| {
+            let Some(ix)=w.tabs.iter().position(|t|t.backup_id==id) else { return; };
+            if saved { w.close_tab(ix,window,cx); }
+            else { w.show_toast(crate::settings::tr("保存没有完成，标签未关闭", "Not saved; the tab was kept open").into(),cx); }
+        }) { return; }
         if self.tabs[ix].view.dirty(cx) && self.tabs[ix].view.recovery_sensitive(cx) {
             self.confirm_close = Some(self.tabs[ix].backup_id.clone());
             cx.notify();
@@ -1276,7 +1227,7 @@ impl OfficeWindow {
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix>=self.tabs.len() { return; }
         self.tabs.remove(ix);
-        self.backup_list = backups();
+        self.list_backups_now();
         self.active = match self.active {
             _ if self.tabs.is_empty() => None,
             Some(i) if i > ix => Some(i - 1),
@@ -1317,7 +1268,7 @@ impl OfficeWindow {
         let copy=Self::backup_meta_for_restore(meta);
         self.add_tab(DocOpen::Backup(copy, bytes), window, cx);
         self.arm_backup(cx);
-        self.backup_list = backups();
+        self.list_backups_now();
     }
 
     fn backup_meta_for_restore(meta:&BackupMeta)->BackupMeta {
@@ -1329,7 +1280,7 @@ impl OfficeWindow {
     /// 文档恢复 › 删除.
     pub fn remove_backup(&mut self, meta: &BackupMeta, cx: &mut Context<Self>) {
         if let Err(e)=discard_backup(&meta.id) { self.show_toast(crate::localized_format!("无法删除恢复副本：{}", "Could not remove recovery copy: {}", e).into(),cx); }
-        self.backup_list = backups();
+        self.list_backups_now();
         cx.notify();
     }
 
@@ -1438,26 +1389,25 @@ impl OfficeWindow {
     }
 
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (open,family)=match open.prepare() {
-            Ok(prepared)=>prepared,
-            Err(error)=>{ self.show_toast(error.to_string().into(),cx);return false; }
-        };
-        let view = match handle::open_doc_checked(family, &open, window, cx) {
-            Ok(view)=>view,
-            Err(error)=>{ self.show_toast(error.into(),cx);return false; }
-        };
-        let sub = view.subscribe(window, cx);
-        let backup_id = match &open {
-            DocOpen::Backup(m, _) => m.id.clone(),
+        match handle::load(open) {
+            Ok(loaded)=>{ self.add_loaded(loaded,window,cx);true }
+            Err(error)=>{ self.show_toast(error.into(),cx);false }
+        }
+    }
+
+    fn add_loaded(&mut self, loaded: handle::Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        let backup_id = match &loaded {
+            handle::Loaded::Other(_, DocOpen::Backup(m, _)) => m.id.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
+        let view = handle::show(loaded, window, cx);
+        let sub = view.subscribe(window, cx);
         self.backstage = false;
         self.tabs.push(Tab { backup_id, view, _sub: sub });
         self.active = Some(self.tabs.len() - 1);
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
-        true
     }
 
     /// (Re)arm the 30s auto-backup for the focused tab (feature-map §5:
@@ -1467,33 +1417,83 @@ impl OfficeWindow {
         let secs = std::env::var("PURE_OFFICE_AUTOSAVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(BACKUP_SECS);
         self.backup_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(secs)).await;
-            let _ = this.update(cx, |w, cx| { w.backup_task = None; w.write_backup_now(cx); });
+            let _ = this.update(cx, |w, cx| { w.backup_task = None; w.back_up(cx); });
         }));
     }
 
-    /// Snapshot all dirty tabs, including background tabs and the home page.
-    fn write_backup_now(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut error = None;
-        let mut cleanup_error = None;
-        for t in &self.tabs {
-            let d = &t.view;
-            if d.recovery_sensitive(cx)||!d.dirty(cx) {
-                if let Err(e)=discard_backup(&t.backup_id) { cleanup_error=Some(e.to_string()); }
-                continue;
+    /// The automatic backup of all dirty tabs, including background tabs and
+    /// the home page: copied here, serialised and written in the background.
+    /// `false`: a protected document's old copy could not be removed.
+    fn back_up(&mut self, cx: &mut Context<Self>) -> bool {
+        // One at a time: the changes since then get the next one.
+        if self.backup_writing.is_some() { self.arm_backup(cx); return true; }
+        let cleaned = self.drop_idle_backups(cx);
+        let ids: Vec<String> = self.tabs.iter().filter(|t| t.wants_backup(cx)).map(|t| t.backup_id.clone()).collect();
+        self.backup_writing = Some(cx.spawn(async move |this, cx| {
+            let mut error = None;
+            for id in ids {
+                // Copied when its turn comes, so only one copy is in memory.
+                let Ok(copy) = this.update(cx, |w, cx| w.tabs.iter().find(|t| t.backup_id == id && t.wants_backup(cx)).map(|t| t.backup(cx))) else { return };
+                let Some(copy) = copy else { continue };
+                if let Err(e) = cx.background_executor().spawn(async move { copy.write_aside() }).await { error = Some(e.to_string()); }
             }
-            let Some(bytes) = d.backup_snapshot(cx) else { error = Some("Snapshot unavailable".to_string()); continue; };
-            if let Err(e) = write_backup(&t.backup_id, &d.title(cx), d.path(cx).as_ref(), d.backup_ext(cx), &bytes) { error = Some(e.to_string()); }
+            let _ = this.update(cx, |w, cx| {
+                w.backup_writing = None;
+                w.list_backups(cx);
+                w.backup_failed(error, cx);
+            });
+        }));
+        cleaned
+    }
+
+    /// The same before a tab, the window or the app closes: done on return.
+    /// It overtakes an automatic backup that is still being written.
+    fn write_backup_now(&mut self, cx: &mut Context<Self>) -> bool {
+        self.backup_writing = None;
+        let mut error = None;
+        for t in self.tabs.iter().filter(|t| t.wants_backup(cx)) {
+            if let Err(e) = t.backup(cx).write() { error = Some(e.to_string()); }
         }
+        let failed = self.backup_failed(error, cx);
+        let cleaned = self.drop_idle_backups(cx);
+        self.list_backups_now();
+        cleaned && !failed
+    }
+
+    /// Remove the copies of saved and protected tabs. `false`: one is left.
+    fn drop_idle_backups(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut error = None;
+        for t in self.tabs.iter().filter(|t| !t.wants_backup(cx)) {
+            if let Err(e) = discard_backup(&t.backup_id) { error = Some(e.to_string()); }
+        }
+        let Some(e) = error else { return true };
+        self.show_toast(crate::localized_format!("未能清理受保护文档的旧恢复副本，已阻止关闭或退出：{}", "Could not remove an old recovery copy for a protected document; close or quit was blocked: {}", e).into(),cx);
+        false
+    }
+
+    /// Report a failed backup and try again later.
+    fn backup_failed(&mut self, error: Option<String>, cx: &mut Context<Self>) -> bool {
+        let Some(e) = error else { return false };
+        self.show_toast(crate::localized_format!("自动恢复备份失败：{}", "Recovery backup failed: {}", e).into(), cx);
+        self.arm_backup(cx);
+        true
+    }
+
+    /// Read the list of recovery copies again. Every file is read whole to
+    /// check it, so after an automatic backup this runs in the background.
+    fn list_backups(&mut self, cx: &mut Context<Self>) {
+        self.backup_listing = Some(cx.spawn(async move |this, cx| {
+            let list = cx.background_executor().spawn(async { backups() }).await;
+            let _ = this.update(cx, |w, cx| {
+                w.backup_list = list;
+                if w.active.is_none() { cx.notify(); }
+            });
+        }));
+    }
+
+    fn list_backups_now(&mut self) {
+        self.backup_listing = None;
         self.backup_list = backups();
-        if let Some(e)=cleanup_error {
-            self.show_toast(crate::localized_format!("未能清理受保护文档的旧恢复副本，已阻止关闭或退出：{}", "Could not remove an old recovery copy for a protected document; close or quit was blocked: {}", e).into(),cx);
-            return false;
-        }
-        if let Some(e) = error {
-            self.show_toast(crate::localized_format!("自动恢复备份失败：{}", "Recovery backup failed: {}", e).into(), cx);
-            self.arm_backup(cx);
-            false
-        } else { true }
     }
 
     fn command_active(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -1586,14 +1586,30 @@ impl OfficeWindow {
         }
     }
 
+    /// `then` runs once tab `ix` is no longer being saved, with whether that
+    /// worked. `false`: it is not being saved now.
+    fn after_save(&self, ix: usize, window: &Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self,bool,&mut Window,&mut Context<Self>)+'static) -> bool {
+        let (office,handle)=(cx.weak_entity(),window.window_handle());
+        self.tabs[ix].view.when_saved(Box::new(move |saved,cx| {
+            let _=handle.update(cx,|_,window,cx|office.update(cx,|w,cx|then(w,saved,window,cx)));
+        }),cx)
+    }
+
     fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.iter().any(|tab|tab.view.pending_editor_close(window,cx)) { return; }
+        if self.may_close(window,cx) { window.remove_window(); }
+    }
+
+    /// Whether the window can close now. If not it asks, or closes by itself
+    /// once the save that is being written is done.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.tabs.iter().any(|tab|tab.view.pending_editor_close(window,cx)) { return false; }
+        if (0..self.tabs.len()).any(|ix|self.after_save(ix,window,cx,|w,_,window,cx|w.request_window_close(window,cx))) { return false; }
         let dirty=self.tabs.iter().any(|t|t.view.dirty(cx));
         let backup_ready=dirty||self.write_backup_now(cx);
         match window_close_decision(dirty,backup_ready) {
-            QuitGuardDecision::Allow=>window.remove_window(),
-            QuitGuardDecision::Confirm=>{self.confirm_window_close=true;cx.notify();},
-            QuitGuardDecision::Block=>{},
+            QuitGuardDecision::Allow=>true,
+            QuitGuardDecision::Confirm=>{self.confirm_window_close=true;cx.notify();false},
+            QuitGuardDecision::Block=>false,
         }
     }
 
@@ -1603,10 +1619,14 @@ impl OfficeWindow {
     }
 
     fn save_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.write_backup_now(cx) { return; }
         self.confirm_window_close=false;cx.notify();
         for t in &self.tabs { if t.view.dirty(cx) { t.view.save(false,window,cx); } }
-        if self.tabs.iter().all(|t|!t.view.dirty(cx)) { window.remove_window(); }
+        self.close_when_saved(window,cx);
+    }
+
+    fn close_when_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if (0..self.tabs.len()).any(|ix|self.after_save(ix,window,cx,|w,_,window,cx|w.close_when_saved(window,cx))) { return; }
+        if self.tabs.iter().all(|t|!t.view.dirty(cx)) { if self.write_backup_now(cx) { window.remove_window(); } }
         else { self.show_toast(crate::settings::tr("请完成保存后再关闭窗口", "Finish saving before closing the window").into(),cx); }
     }
 
@@ -1896,8 +1916,17 @@ fn pending_editor_in_any_office_window(cx:&mut App)->bool {
     false
 }
 
+/// `then` runs once a save that is being written in some window is done.
+/// `false`: none is.
+fn after_any_save(cx:&mut App,then:fn(&mut App))->bool {
+    cx.windows().into_iter().any(|handle|cx.update_window(handle,|root,_,cx| {
+        let Ok(view)=root.downcast::<OfficeWindow>() else { return false; };
+        view.read(cx).tabs.iter().any(|t|t.view.when_saved(Box::new(move |_,cx|then(cx)),cx))
+    }).unwrap_or(false))
+}
+
 pub(crate) fn request_app_quit(cx:&mut App)->bool {
-    if pending_editor_in_any_office_window(cx) { return false; }
+    if pending_editor_in_any_office_window(cx) || after_any_save(cx,crate::app::quit) { return false; }
     let (dirty,backup_ready)=inspect_office_windows(cx,true);
     match app_quit_decision(dirty.len(),backup_ready,false) {
         QuitGuardDecision::Allow=>true,
@@ -1922,26 +1951,28 @@ pub(crate) fn request_app_quit(cx:&mut App)->bool {
 }
 
 pub(crate) fn prepare_confirmed_app_quit(cx:&mut App)->bool {
-    if pending_editor_in_any_office_window(cx) { return false; }
+    if pending_editor_in_any_office_window(cx) || after_any_save(cx,crate::app::quit_confirmed_office) { return false; }
     let (dirty,backup_ready)=inspect_office_windows(cx,true);
     app_quit_decision(dirty.len(),backup_ready,true)==QuitGuardDecision::Allow
 }
 
 fn save_all_office_and_continue_quit(cx:&mut App) {
-    let mut backup_ready=true;
     for handle in cx.windows() {
         let result=cx.update_window(handle,|root,window,cx| {
-            let Ok(view)=root.downcast::<OfficeWindow>() else {return None;};
-            Some(view.update(cx,|office,cx| {
-                if !office.write_backup_now(cx) { return false; }
+            let Ok(view)=root.downcast::<OfficeWindow>() else {return;};
+            view.update(cx,|office,cx| {
                 office.confirm_quit=false;office.quit_dirty_titles.clear();office.quit_has_sensitive_changes=false;
                 for t in &office.tabs { if t.view.dirty(cx) { t.view.save(false,window,cx); } }
-                cx.notify();true
-            }))
+                cx.notify();
+            });
         });
-        match result { Ok(Some(ready))=>backup_ready&=ready,Ok(None)=>{},Err(_)=>backup_ready=false }
+        if result.is_err() { return; }
     }
-    if !backup_ready { return; }
+    continue_quit_when_saved(cx);
+}
+
+fn continue_quit_when_saved(cx:&mut App) {
+    if after_any_save(cx,continue_quit_when_saved) { return; }
     let (dirty,backup_ready)=inspect_office_windows(cx,false);
     match app_quit_decision(dirty.len(),backup_ready,false) {
         QuitGuardDecision::Allow=>crate::app::quit(cx),
@@ -2131,14 +2162,7 @@ impl OfficeWindow {
         };
         let body = match self.backstage { true => self.backstage_page(cx).unwrap_or(body), false => body };
         // The Ribbon belongs to the window (M3/D1): the active tab supplies it.
-        let ribbon: Option<AnyElement> = match self.active.filter(|_| !self.backstage) {
-            Some(ix) => self
-                .tabs
-                .get(ix)
-                .map(|t| t.view.clone())
-                .and_then(|view| view.ribbon(window, cx)),
-            None => None,
-        };
+        let (title, ribbon, status) = self.strips(window, cx);
         // A document modal shields the Ribbon like the title bar and status bar.
         let modal = self.doc_modal(cx);
         let ribbon = ribbon.map(|r| div().relative().flex_none().child(r).when(modal, |d| d.child(chrome::modal_shield("ribbon-modal-shield", false))));
@@ -2290,11 +2314,12 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &ZoomReset, window, cx| w.command_active(DocCommand::ZoomReset, window, cx)))
             .on_action(cx.listener(|w, _: &ZoomPageWidth, window, cx| w.command_active(DocCommand::ZoomPageWidth, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleNav, window, cx| w.command_active(DocCommand::ToggleNav, window, cx)))
-            .child(self.title_bar(window, cx))
+            .child(title)
             .children(ribbon)
             .child(div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().child(body))
-            .children(self.fluent_status(f32::from(window.viewport_size().width) < 600., cx))
+            .children(status)
             .children(toast)
+            .children(self.opening_card(cx))
             .children(self.overlay(cx))
             .into_any_element()
     }
@@ -2458,36 +2483,7 @@ mod print_preview_tests {
 }
 
 #[cfg(test)]
-mod open_request_tests {
-    use super::OpenRequests;
-    use std::path::PathBuf;
-
-    #[test]
-    fn batch_open_requests_keep_every_path_in_order() {
-        let mut requests=OpenRequests::default();
-        let first=PathBuf::from("one.doc");
-        let second=PathBuf::from("two.xls");
-        let third=PathBuf::from("three.ppt");
-        let generation=requests.replace(vec![first.clone(),second.clone(),third.clone()]);
-        assert!(requests.is_current(generation));
-        assert_eq!(requests.paths.pop_front(),Some(first));
-        assert_eq!(requests.paths.pop_front(),Some(second));
-        assert_eq!(requests.paths.pop_front(),Some(third));
-        assert!(requests.paths.is_empty());
-    }
-
-    #[test]
-    fn replacing_open_batch_rejects_stale_completion() {
-        let mut requests=OpenRequests::default();
-        let stale=requests.replace(vec![PathBuf::from("protected.docx"),PathBuf::from("later.doc")]);
-        assert_eq!(requests.paths.pop_front(),Some(PathBuf::from("protected.docx")));
-        let current=requests.replace(vec![PathBuf::from("replacement.xlsx")]);
-        assert!(!requests.is_current(stale));
-        assert!(requests.is_current(current));
-        assert_eq!(requests.paths.pop_front(),Some(PathBuf::from("replacement.xlsx")));
-        assert!(requests.paths.is_empty());
-    }
-}
+mod saving_tests;
 
 #[cfg(test)]
 mod open_failure_atomicity_tests {
@@ -2499,7 +2495,7 @@ mod open_failure_atomicity_tests {
     use std::sync::Arc;
     use std::time::{Duration,Instant};
 
-    static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+    pub(super) static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
 
     struct Fixtures(PathBuf);
 
@@ -2551,7 +2547,7 @@ mod open_failure_atomicity_tests {
         let path=fixtures.write("conflict.docx",&docx("opened version"));
         let (open,_)=DocOpen::File(path.clone()).prepare().unwrap();
         let (writer,cx)=cx.add_window_view(|window,cx|WriterView::from_open(&open,window,cx));
-        let save=|as_copy,cx:&mut VisualTestContext|cx.update(|window,cx|writer.update(cx,|v,cx|v.save(as_copy,window,cx)));
+        let save=|as_copy,cx:&mut VisualTestContext|{cx.update(|window,cx|writer.update(cx,|v,cx|v.save(as_copy,window,cx)));cx.run_until_parked();};
         let text=|path:&std::path::Path|crate::docx::import(&std::fs::read(path).unwrap(),&crate::docx::ImportOptions::default()).unwrap().doc.blocks[0].text.plain_text();
 
         save(false,cx);
@@ -2752,6 +2748,9 @@ mod open_failure_atomicity_tests {
         for (path,expected_error) in [(unsupported,unsupported_error),(malformed,malformed_error)] {
             cx.update(|window,app| {
                 office.update(app,|w,cx|w.open_path(path,window,cx));
+            });
+            cx.run_until_parked();
+            cx.update(|window,app| {
                 window.draw(app).clear();
                 let state=office.read(app);
                 assert_eq!(state.tabs.len(),1);
@@ -2766,6 +2765,9 @@ mod open_failure_atomicity_tests {
 
         cx.update(|window,app| {
             office.update(app,|w,cx|w.open_path(successful,window,cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window,app| {
             window.draw(app).clear();
             let state=office.read(app);
             assert_eq!(state.tabs.len(),2);
@@ -2794,6 +2796,9 @@ mod open_failure_atomicity_tests {
         let home_focus=cx.update(|_,app|office.read(app).focus.clone());
         cx.update(|window,app| {
             office.update(app,|w,cx|w.open_path(unsupported,window,cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window,app| {
             window.draw(app).clear();
             let state=office.read(app);
             assert!(state.tabs.is_empty());
@@ -2830,6 +2835,9 @@ mod open_failure_atomicity_tests {
         let source_len=std::fs::metadata(&oversized).unwrap().len();
         cx.update(|window,app|{
             office.update(app,|w,cx|w.open_path(oversized.clone(),window,cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window,app| {
             window.draw(app).clear();
             let state=office.read(app);
             assert_eq!(state.tabs.len(),1);
@@ -2908,6 +2916,9 @@ mod open_failure_atomicity_tests {
         ));
         cx.update(|window,app|{
             office.update(app,|w,cx|w.open_paths(vec![xlsx.clone(),pptx.clone()],window,cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window,app| {
             window.draw(app).clear();
             let state=office.read(app);
             assert_eq!(state.tabs.len(),1);
@@ -3005,6 +3016,9 @@ mod open_failure_atomicity_tests {
         let (office,cx)=cx.add_window_view(OfficeWindow::new);
         cx.update(|window,app|{
             office.update(app,|w,cx|w.open_paths(vec![writer_path.clone(),sheet_path.clone(),slides_path.clone()],window,cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window,app| {
             window.draw(app).clear();
         });
         cx.update(|_,app|{
@@ -3039,7 +3053,8 @@ mod open_failure_atomicity_tests {
         for path in &paths {std::fs::write(path,&bytes).unwrap();}
         let (office,cx)=cx.add_window_view(OfficeWindow::new);
         cx.simulate_resize(size(px(1280.),px(900.)));
-        cx.update(|window,app|office.update(app,|w,cx|{w.open_paths(paths.to_vec(),window,cx);w.switch_tab(1,window,cx);}));
+        cx.update(|window,app|office.update(app,|w,cx|w.open_paths(paths.to_vec(),window,cx)));cx.run_until_parked();
+        cx.update(|window,app|office.update(app,|w,cx|w.switch_tab(1,window,cx)));
         for order in [[0,1,2,3],[2,0,1,3]] {
             let closed_id=cx.update(|window,app|{
                 let closed_id=office.update(app,|w,cx|{
@@ -3421,7 +3436,8 @@ mod open_failure_atomicity_tests {
         cx.update(|window,app|{
             office.update(app,|office,cx|{
                 begin_zoom_transition(office);
-                office.open_path(path,window,cx);
+                // Read already: this is about the frames after that.
+                assert!(office.add_tab(DocOpen::File(path),window,cx));
             });
             let writer=active_writer(office,app);
             let baseline=read_only_state(&writer,app);

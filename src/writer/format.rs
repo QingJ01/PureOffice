@@ -43,7 +43,7 @@ impl WriterView {
     /// A run-format edit: the selected runs, or with a bare caret the text
     /// typed next (like ⌘B).
     pub fn style_runs(&mut self, f: impl Fn(&mut Marks), cx: &mut Context<Self>) {
-        if self.core.sel.is_collapsed() {
+        if self.bare_caret() {
             let h = self.core.sel.head;
             let mut m = self.core.pending_marks.clone().unwrap_or_else(|| self.core.text_of(h.block).map(|t| t.marks_at(h.offset)).unwrap_or_default());
             f(&mut m);
@@ -51,7 +51,7 @@ impl WriterView {
             cx.notify();
             return;
         }
-        self.core.apply_marks(f);
+        self.mark_selection(f);
         self.core.dirty = false;
         self.changed(cx);
     }
@@ -180,7 +180,7 @@ impl WriterView {
 
     /// 更改大小写 / 全角半角 over the selection.
     pub fn change_case(&mut self, mode: CaseChange, cx: &mut Context<Self>) {
-        if self.core.sel.is_collapsed() {
+        if self.bare_caret() {
             self.toast(tr("请先选择文字", "Select some text first"));
             cx.notify();
             return;

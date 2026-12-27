@@ -1,69 +1,74 @@
+use crate::crypt::ProtectionState;
 use crate::office::DocView;
-use crate::save_conflict::{FileFingerprint,SaveTarget};
+use crate::save_conflict::SaveTarget;
+use crate::saving::{self,Job,Saver};
 use gpui::*;
 use pureoffice_opc::compatibility::Report;
 use std::path::{Path,PathBuf};
 
 pub(crate) trait CompatibleSave: DocView {
+    /// What [`Self::save_done`] needs to know about the written file.
+    type Extra: Send+'static;
     fn save_report(&self,_path:&Path) -> Report {Report::default()}
-    fn save_pending(&self) -> bool;
-    fn set_save_pending(&mut self,pending:bool);
-    fn save_fingerprint(&self) -> Option<FileFingerprint>;
-    fn write_approved(&mut self,path:PathBuf,target:SaveTarget,cx:&mut Context<Self>);
+    fn saver_mut(&mut self) -> &mut Saver;
+    /// The flag every edit sets.
+    fn edited(&mut self) -> &mut bool;
+    fn protection(&mut self) -> Option<&mut ProtectionState> {None}
+    /// The document as it is now, for a background thread: only clone here.
+    /// `None`: it cannot be saved like this, and the view says why.
+    fn copy_to_save(&mut self,path:&Path,cx:&mut Context<Self>) -> Option<Job<Self::Extra>>;
+    /// `path` holds the copy. [`Self::edited`]: there are changes since.
+    fn save_done(&mut self,path:PathBuf,extra:Self::Extra,cx:&mut Context<Self>);
+    fn save_failed(&mut self,error:&str,cx:&mut Context<Self>);
 }
 
 pub fn request<V:CompatibleSave>(view:&mut V,path:PathBuf,window:&mut Window,cx:&mut Context<V>) {
-    if view.save_pending() {return;}
+    if view.saver_mut().pending {return;}
+    if view.saver_mut().running() {view.saver_mut().queue(path);return;}
     let report=view.save_report(&path);
-    if report.is_empty() {check_conflict(view,path,report,None,window,cx);return;}
+    if report.is_empty() {saving::start(view,path,report,None,window,cx);return;}
     let english=crate::settings::english();
     let details=report.issues.iter().map(|i|format!("• {}",if english {&i.en} else {&i.zh})).collect::<Vec<_>>().join("\n");
     let detail=format!("{}: {}\n\n{}\n\n{}",crate::settings::tr("目标","Destination"),path.display(),details,
         crate::settings::tr("继续保存可能永久丢失信息。建议取消后另存为保留完整内容的格式。这不是完整的外部兼容性保证。","Continuing may permanently lose information. Cancel and save in a format that preserves the content. This is not a guarantee of full external compatibility."));
     let mut buttons=vec![PromptButton::cancel(crate::settings::tr("取消","Cancel"))];
     if !report.blocked() {buttons.push(PromptButton::new(crate::settings::tr("仍然保存","Save anyway")));}
-    view.set_save_pending(true);
+    view.saver_mut().pending=true;
     let title=if report.blocked() {crate::settings::tr("无法安全保存","Cannot save safely")} else {crate::settings::tr("保存前兼容性检查","Compatibility check before saving")};
     let rx=window.prompt(PromptLevel::Warning,title,Some(&detail),&buttons,cx);
     cx.notify();
     cx.spawn_in(window,async move |this,cx| {
         let approved=rx.await.ok()==Some(1)&&!report.blocked();
         let _=this.update_in(cx,|v,w,cx| {
-            v.set_save_pending(false);
+            v.saver_mut().pending=false;
             if approved {
                 // A queued edit must not reuse approval for a different set of losses.
                 if v.save_report(&path)!=report {request(v,path,w,cx);}
-                else {check_conflict(v,path,report,None,w,cx);}
-            }
+                else {saving::start(v,path,report,None,w,cx);}
+            } else {saving::settle(v,false,w,cx);}
             crate::office::restore_editor_focus(w,cx.entity_id(),cx);
             cx.notify();
         });
     }).detach();
 }
 
-fn check_conflict<V:CompatibleSave>(view:&mut V,path:PathBuf,report:Report,approved:Option<SaveTarget>,window:&mut Window,cx:&mut Context<V>) {
-    let (conflict,target)=SaveTarget::check(view.path().as_deref(),view.save_fingerprint(),&path);
-    if !conflict||approved==Some(target) {
-        view.write_approved(path,target,cx);
-        return;
-    }
-
+/// The file on disk changed since it was opened. The save goes on, or ends here.
+pub(crate) fn ask_overwrite<V:CompatibleSave>(view:&mut V,path:PathBuf,report:Report,target:SaveTarget,window:&mut Window,cx:&mut Context<V>) {
     let title=crate::settings::tr("保存冲突","Save conflict");
     let detail=crate::settings::tr(
         "打开或上次保存后，文件可能已被外部修改。\n覆盖将替换磁盘上的版本。\n取消会保留磁盘文件和当前编辑。",
         "The file on disk may have changed.\nOverwrite replaces the disk file.\nCancel keeps the disk file and your edits.");
     let buttons=[PromptButton::cancel(crate::settings::tr("取消","Cancel")),PromptButton::new(crate::settings::tr("覆盖","Overwrite"))];
-    view.set_save_pending(true);
+    view.saver_mut().pending=true;
     let rx=window.prompt(PromptLevel::Warning,title,Some(detail),&buttons,cx);
     cx.notify();
     cx.spawn_in(window,async move |this,cx| {
         let overwrite=rx.await.ok()==Some(1);
         let _=this.update_in(cx,|v,w,cx| {
-            v.set_save_pending(false);
-            if overwrite {
-                if v.save_report(&path)!=report {request(v,path,w,cx);}
-                else {check_conflict(v,path,report,Some(target),w,cx);}
-            }
+            v.saver_mut().pending=false;
+            if !overwrite {saving::settle(v,false,w,cx);}
+            else if v.save_report(&path)!=report {v.saver_mut().stopped();request(v,path,w,cx);}
+            else {saving::start(v,path,report,Some(target),w,cx);}
             crate::office::restore_editor_focus(w,cx.entity_id(),cx);
             cx.notify();
         });

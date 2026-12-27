@@ -332,7 +332,7 @@ impl Workspace {
                 // Word (.docx): blocks become a document; sectPr page setup lands in Meta.page.
                 "docx" => crate::store::read_bounded(p, crate::store::EXPORT_FILE_LIMIT).and_then(|bytes| {
                     let root = crate::shared_store::library_dir();
-                    crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root) })
+                    crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root), columns: true })
                         .map_err(anyhow::Error::from)
                         .and_then(|out| {
                             let id = self.store.create_from(&out.doc)?;

@@ -1,0 +1,6 @@
+# 文字、表格、演示、Markdown、PDF：在开着的窗口里打开一个文件，看窗口停住多久
+resize 1280 800
+wait 800
+pick {doc}
+bench 1 key cmd-o
+blocks 3500

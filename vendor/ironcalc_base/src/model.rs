@@ -39,7 +39,7 @@ use crate::{
     utils as common,
 };
 
-use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen};
+use crate::evaluation::{CellKey, Evaluation, FormulaCell, Restart, Seen};
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -698,6 +698,7 @@ impl<'a> Model<'a> {
             }
         }
         if changed {
+            self.forget_results();
             self.parsed_formulas = vec![];
             self.parse_formulas();
         }
@@ -832,7 +833,10 @@ impl<'a> Model<'a> {
             row: cell.0,
             column: cell.1,
         };
-        let result = match self.evaluate_node_in_context(&node, context) {
+        self.evaluation.is_rule = true;
+        let result = self.evaluate_node_in_context(&node, context);
+        self.evaluation.is_rule = false;
+        let result = match result {
             CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
             CalcResult::Range { .. } => {
                 CalcResult::new_error(Error::VALUE, context, "Range".to_string())
@@ -1190,6 +1194,11 @@ impl<'a> Model<'a> {
             let array_width = array[0].len() as i32;
             let array_height = array.len() as i32;
 
+            // The cells it writes may lie beyond the used area.
+            let is_single = (array_width, array_height) == (1, 1);
+            if original_range.is_some_and(|(_, area)| area != (1, 1) || !is_single) {
+                self.evaluation.used_area.remove(&sheet);
+            }
             match original_range {
                 Some((true, old_area)) => {
                     return match self.spill_dynamic_array(
@@ -1242,6 +1251,10 @@ impl<'a> Model<'a> {
                             };
                             // The cells are created on demand: a structural
                             // operation may have moved the array without them.
+                            // A lookup may have read such a cell as empty.
+                            if self.workbook.worksheets[sheet as usize].cell(r, c).is_none() {
+                                self.note_made_cell(sheet);
+                            }
                             self.workbook.worksheets[sheet as usize].update_cell(r, c, new_cell)?;
                         }
                     }
@@ -1354,12 +1367,16 @@ impl<'a> Model<'a> {
         // If the cell is the anchor of a CSE array formula, fill all spill cells
         if let Some((false, (width, height))) = original_range {
             let spill_value = formula_value_to_spill_value(&formula_value);
-            let ws = &mut self.workbook.worksheets[sheet as usize];
             for r in row..row + height {
                 for c in column..column + width {
                     if r == row && c == column {
                         continue;
                     }
+                    // Created on demand, as above.
+                    if self.workbook.worksheets[sheet as usize].cell(r, c).is_none() {
+                        self.note_made_cell(sheet);
+                    }
+                    let ws = &mut self.workbook.worksheets[sheet as usize];
                     let existing_style = ws.get_style(r, c);
                     ws.update_cell(
                         r,
@@ -1371,6 +1388,23 @@ impl<'a> Model<'a> {
                         },
                     )?;
                 }
+            }
+        }
+
+        // pureoffice: nothing is written if nothing changes, so that what holds
+        // the cells can tell (`sheet_data/stamp.rs`).
+        if let (Some(Cell::CellFormula { f, s: style, v }), None) = (
+            self.workbook.worksheets[sheet as usize].cell(row, column).as_deref(),
+            original_range,
+        ) {
+            let same = match (v, &formula_value) {
+                (FormulaValue::Number(before), FormulaValue::Number(now)) => {
+                    before.to_bits() == now.to_bits()
+                }
+                (before, now) => before == now,
+            };
+            if same && *f == formula && *style == s {
+                return Ok(());
             }
         }
 
@@ -1454,6 +1488,12 @@ impl<'a> Model<'a> {
         let CellReferenceIndex { sheet, row, column } = anchor;
         let height = array.len() as i32;
         let width = array[0].len() as i32;
+        if self.evaluation.partial && (width, height) != (1, 1) {
+            // pureoffice: it writes to cells others may have read. That takes a
+            // pass over everything.
+            self.evaluation.restart = Some(Restart::SelfContradiction(anchor));
+            return Ok(None);
+        }
         let spill_error = |message: &str| {
             Some(CalcResult::new_error(
                 Error::SPILL,
@@ -1794,6 +1834,8 @@ impl<'a> Model<'a> {
         let mut numbers = Vec::with_capacity(width * height);
         let mut only_numbers = true;
         for row in left.row..=right.row {
+            #[cfg(test)]
+            self.check_read(left.sheet, (row, row), (left.column, right.column));
             // A row the sheet holds as numbers is copied as it is. Not while
             // the pass is being abandoned: nothing read then is a value.
             if self.evaluation.restart.is_none() && !self.evaluation.unwinding {
@@ -1881,6 +1923,8 @@ impl<'a> Model<'a> {
         last_column: i32,
         push: &mut impl FnMut(ArrayNode),
     ) -> (i32, i32) {
+        #[cfg(test)]
+        self.check_read(sheet, (row, row), (column, last_column));
         let evaluation = &mut self.evaluation;
         if evaluation.restart.is_some() || evaluation.unwinding {
             // Nothing read now counts, and nothing is put on record: leave
@@ -3149,7 +3193,7 @@ impl<'a> Model<'a> {
     }
 
     // Helper function that returns a defined name given the name and scope
-    fn get_parsed_defined_name(
+    pub(crate) fn get_parsed_defined_name(
         &self,
         name: &str,
         scope: Option<u32>,

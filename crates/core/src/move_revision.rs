@@ -46,7 +46,7 @@ pub(crate) fn validate(doc: &Document) -> Result<(), &'static str> {
     let mut groups: BTreeMap<&str, Vec<(usize, &Block, &MoveRevision)>> = BTreeMap::new();
     for (position, block) in doc.blocks.iter().enumerate() {
         if let Some(revision) = &block.move_revision {
-            if !plain(block) || position.checked_sub(1).is_some_and(|previous| doc.blocks[previous].paragraph_mark.is_some()) { return Err("move halves require independent plain top-level text paragraphs"); }
+            if !plain(block) { return Err("move halves require independent plain top-level text paragraphs"); }
             groups.entry(&revision.name).or_default().push((position, block, revision));
         }
     }

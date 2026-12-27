@@ -23,6 +23,8 @@ const BTE_PAPX: usize = 13;
 const CLX: usize = 33;
 const PLF_LST: usize = 73;
 const PLF_LFO: usize = 74;
+/// The highest ilfo a paragraph can have.
+const MAX_LFO: usize = 0x7FE;
 
 #[derive(Clone, PartialEq, Default)]
 struct Chp {
@@ -79,11 +81,14 @@ impl Chp {
 struct Pap {
     jc: u8,
     outline: Option<u8>,
-    in_table: bool,
-    /// Row end: carries the row's cell layout.
+    /// How many tables it is in.
+    depth: u8,
+    /// The end of a cell; of a row, with the row's cell layout.
+    cell_end: bool,
     row_end: Option<usize>,
-    /// task-40: list membership — 1-based ilfo (1=bullet LFO, 2=ordered).
+    /// task-40: list membership — 1-based ilfo (1=bullet LFO, one for each numbered list) and level.
     ilfo: u16,
+    ilvl: u8,
 }
 
 impl Pap {
@@ -101,15 +106,18 @@ impl Pap {
             g.extend_from_slice(&0x460Bu16.to_le_bytes());
             g.extend_from_slice(&self.ilfo.to_le_bytes());
             g.extend_from_slice(&0x260Au16.to_le_bytes());
-            g.push(0);
+            g.push(self.ilvl);
         }
-        if self.in_table {
-            g.extend_from_slice(&0x2416u16.to_le_bytes());
-            g.push(1);
+        // sprmPFInTable and sprmPItap; the ends of cells and rows in an inner table are
+        // paragraph marks that say so.
+        if self.depth > 0 {
+            g.extend_from_slice(&[0x16, 0x24, 1, 0x49, 0x66, self.depth, 0, 0, 0]);
+        }
+        if self.cell_end && self.depth > 1 {
+            g.extend_from_slice(&[0x4B, 0x24, 1]);
         }
         if let Some(n) = self.row_end {
-            g.extend_from_slice(&0x2417u16.to_le_bytes());
-            g.push(1);
+            g.extend_from_slice(&[if self.depth > 1 { 0x4C } else { 0x17 }, 0x24, 1]);
             // sprmTDefTable: itcMac, rgdxaCenter[itcMac+1], rgTc80[itcMac].
             let n = n.clamp(1, 63);
             let width = 9000 / n as i16;
@@ -136,6 +144,10 @@ impl Pap {
 /// per-paragraph properties.
 #[derive(Default)]
 struct Flat {
+    /// The numbered lists, and how many containers and how many tables are around what is written.
+    lists: Vec<List>,
+    within: u32,
+    depth: u8,
     text: Vec<u16>,
     chp: Vec<Chp>,
     /// (index of the paragraph mark, props).
@@ -209,7 +221,7 @@ impl Flat {
     fn mark(&mut self, ch: u16, p: Pap) {
         self.text.push(ch);
         self.chp.push(Chp::default());
-        self.paras.push((self.text.len() - 1, p));
+        self.paras.push((self.text.len() - 1, Pap { depth: self.depth, ..p }));
     }
 
     fn rich(&mut self, t: &RichText, base: &Chp) {
@@ -287,7 +299,7 @@ impl Flat {
             self.mark(0x0D, Pap { jc, ..Default::default() });
             return;
         };
-        let pic = crate::store::export_path_in(&root, src)
+        let pic = crate::store::own_file(&root, src)
             .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT).ok())
             .and_then(|bytes| normalize_pic(&bytes));
         let Some((bytes, (nw, nh))) = pic else {
@@ -303,28 +315,29 @@ impl Flat {
         self.mark(0x0D, Pap { jc, ..Default::default() });
     }
 
-    fn blocks(&mut self, bs: &[Block]) {
-        let mut seq = 0u32;
+    /// `depth`: how many list items are around them, `outer`: the numbered list of the innermost.
+    fn blocks(&mut self, bs: &[Block], depth: usize, outer: Option<u16>) {
+        // The running list, if the block before was in it, and its next number.
+        let (mut list, mut next, mut fresh) = (None, 1, outer);
         for b in bs {
             let jc = match b.align { Align::Center => 1, Align::Right => 2, Align::Justify => 3, Align::Left => 0 };
+            if !matches!(b.kind, BlockKind::Ordered { .. }) { list = None; }
             match &b.kind {
                 BlockKind::Table(t) => {
+                    (self.depth, self.within) = (self.depth + 1, self.within + 1);
                     for row in &t.rows {
-                        for cell in row {
-                            for (i,b) in cell.blocks.iter().enumerate() {
-                                if i>0 {self.push("\n",&Chp::default());}
-                                self.rich(&b.text,&Chp::default());
-                            }
-                            self.mark(0x07, Pap { in_table: true, ..Default::default() });
-                        }
-                        self.mark(0x07, Pap { in_table: true, row_end: Some(row.len()), ..Default::default() });
+                        for cell in row { self.cell(&cell.blocks); }
+                        self.mark(self.cell_mark(), Pap { row_end: Some(row.len()), ..Default::default() });
                     }
+                    (self.depth, self.within) = (self.depth - 1, self.within - 1);
                     continue;
                 }
                 BlockKind::PageBreak => {
-                    self.mark(0x0C, Pap::default());
+                    if self.depth == 0 { self.mark(0x0C, Pap::default()); }
                     continue;
                 }
+                // Of these there is only what is in them.
+                k if k.is_container() && b.text.is_empty() => {}
                 BlockKind::Divider => {
                     self.mark(0x0D, Pap::default());
                     continue;
@@ -343,20 +356,25 @@ impl Flat {
                     base.hps = [44, 32, 30, 28, 24, 24][(*level as usize).clamp(1, 6) - 1];
                     pap.outline = Some(level.saturating_sub(1));
                 }
-                // task-40: real list formatting (ilfo 1=bullet, 2=ordered)
-                // instead of a literal bullet/number prefix.
-                BlockKind::Bullet => pap.ilfo = 1,
-                BlockKind::Ordered { seq: s } => {
-                    seq = s.unwrap_or(seq + 1);
-                    pap.ilfo = 2;
+                // task-40: real list formatting instead of a literal bullet/number prefix.
+                BlockKind::Bullet => (pap.ilfo, pap.ilvl) = (1, depth.min(8) as u8),
+                BlockKind::Ordered { seq } => {
+                    // Word counts a list on over what stands between its items, so each one here is
+                    // one there. Only the first in an item can be a level of the list around it.
+                    let number = seq.unwrap_or(if list.is_some() { next } else { 1 });
+                    let own = list.filter(|_| number == next).or(fresh.filter(|_| number == 1 && depth < 9));
+                    list = own.or_else(|| self.new_list(depth.min(8), number));
+                    (next, fresh) = (number.saturating_add(1), None);
+                    match list.filter(|id| *id > 0) {
+                        Some(id) => (pap.ilfo, pap.ilvl) = (id, depth.min(8) as u8),
+                        None => { self.push(&format!("{} ", crate::editor::core::ordered_marker(number, depth)), &base); list = Some(0); }
+                    }
                 }
                 BlockKind::Todo { done } => self.push(if *done { "☑ " } else { "☐ " }, &base),
                 _ => {}
             }
-            if !matches!(b.kind, BlockKind::Ordered { .. }) {
-                seq = 0;
-            }
             match &b.kind {
+                k if k.is_container() && b.text.is_empty() => {}
                 BlockKind::Code { .. } => {
                     for line in b.text.text.split('\n') {
                         self.push(line, &base);
@@ -369,9 +387,35 @@ impl Flat {
                 }
             }
             if !b.children.is_empty() {
-                self.blocks(&b.children);
+                let inner = if b.kind.is_list() { depth + 1 } else if b.kind.is_container() { 0 } else { depth };
+                let within = u32::from(b.kind.is_container());
+                self.within += within;
+                self.blocks(&b.children, inner, list.filter(|_| b.kind.is_list()));
+                self.within -= within;
             }
         }
+    }
+
+    /// What ends a cell or a row.
+    fn cell_mark(&self) -> u16 { if self.depth > 1 { 0x0D } else { 0x07 } }
+
+    /// A cell ends with its last paragraph, or with one more if there is none or a table is last.
+    fn cell(&mut self, blocks: &[Block]) {
+        let from = self.paras.len();
+        self.blocks(blocks, 0, None);
+        let end = self.cell_mark();
+        match self.paras[from..].last_mut().filter(|(_, p)| p.depth == self.depth) {
+            Some((at, p)) => (self.text[*at], p.cell_end) = (end, true),
+            None => self.mark(end, Pap { cell_end: true, ..Default::default() }),
+        }
+    }
+
+    /// The ilfo of another numbered list, if there can be one more.
+    fn new_list(&mut self, level: usize, start: u32) -> Option<u16> {
+        let id = self.lists.len() + 2;
+        if id > MAX_LFO { return None }
+        self.lists.push(List { level: level as u8, start, within: self.within });
+        Some(id as u16)
     }
 }
 
@@ -457,60 +501,59 @@ fn inline_sp_container(image: &[u8]) -> Vec<u8> {
     out
 }
 
-/// task-40: PlfLst with two single-level LSTs — lsid 1 bullet (•, nfc
-/// 0x17), lsid 2 arabic ("1.", nfc 0).
-fn plf_lst() -> Vec<u8> {
-    let lvl = |nfc: u8, text: &str, numbered: bool| -> Vec<u8> {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let mut l = vec![0u8, 0]; // cbGrpprlChpx/cbGrpprlPapx prefixes
-        l.extend_from_slice(&1u32.to_le_bytes()); // iStartAt
-        l.push(nfc);
-        l.push(0); // jc left, no flags
-        // rgbxchNums: where the "%i" placeholder sits in xst (zero-
-        // terminated); a bullet has none.
-        let mut nums = [0xFFu8; 9];
-        if numbered {
-            nums[0] = 0;
-            nums[1] = 0;
-        }
-        l.extend_from_slice(&nums);
-        l.push(0); // ixchFollow tab
-        l.extend_from_slice(&[0; 8]); // dxaSpace/dxaIndent
-        l.extend_from_slice(&[0; 4]); // cb grpprl chpx/papx, ilvlRestartLim, grfhic
-        // XstSz: byte count including this field itself.
-        l.extend_from_slice(&((utf16.len() as u16) * 2 + 2).to_le_bytes());
-        for u in utf16 {
-            l.extend_from_slice(&u.to_le_bytes());
-        }
-        l
-    };
-    let lstf = |lsid: u32| -> Vec<u8> {
-        let mut s = Vec::with_capacity(28);
-        s.extend_from_slice(&lsid.to_le_bytes());
-        s.extend_from_slice(&0u32.to_le_bytes()); // tplc
-        s.extend_from_slice(&[0xFF; 18]); // rgistdPara = unused
-        s.push(1); // fSimpleList
-        s.push(0);
-        s
-    };
-    let mut out = vec![];
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&lstf(1));
-    out.extend_from_slice(&lvl(0x17, "\u{F0B7}\t", false));
-    out.extend_from_slice(&lstf(2));
-    out.extend_from_slice(&lvl(0x00, "%1.\t", true));
-    out
-}
+/// A numbered list: the level it is at, the number it begins with, how many containers it is in.
+#[derive(Clone, Copy)]
+struct List { level: u8, start: u32, within: u32 }
 
-/// task-40: PlfLfo pairing ilfo 1→lsid 1, ilfo 2→lsid 2 (no overrides).
-fn plf_lfo() -> Vec<u8> {
-    let mut out = 2u32.to_le_bytes().to_vec();
-    for lsid in [1u32, 2] {
-        out.extend_from_slice(&lsid.to_le_bytes());
-        out.extend_from_slice(&[0; 8]);
-        out.extend_from_slice(&[0; 4]); // clfolvl=0 + reserved
+/// PlfLst and what follows it, PlfLfo. The LVLs come after all LSTFs, and only these count
+/// as the PlfLst (whose length is returned). The numbered lists are one to Word but for the
+/// place where each begins; those in a container are another, or the one around would count
+/// on from them.
+fn list_tables(lists: &[List]) -> (Vec<u8>, usize, Vec<u8>) {
+    let n = lists.iter().map(|l| l.within + 2).max().unwrap_or(1) as usize;
+    let mut lst = (n as u16).to_le_bytes().to_vec();
+    for id in 1..=n as u32 {
+        lst.extend_from_slice(&id.to_le_bytes()); // lsid
+        lst.extend_from_slice(&[0; 4]); // tplc
+        lst.extend_from_slice(&[0xFF, 0x0F].repeat(9)); // rgistdPara: no styles
+        lst.extend_from_slice(&[0, 0]); // nine levels, grfhic
     }
-    out
+    let len = lst.len();
+    for list in 0..n {
+        for level in 0..9u16 {
+            let kind = level as usize % 3;
+            let (nfc, text) = if list == 0 { (0x17, vec![[0x2022, 0x25E6, 0x25AA][kind]]) } else { ([0, 4, 2][kind], vec![level, u16::from(b'.')]) };
+            lst.extend_from_slice(&1u32.to_le_bytes()); // iStartAt
+            lst.extend_from_slice(&[nfc, 0]); // left, no flags
+            // rgbxchNums: where in the text its own number stands, from 1.
+            lst.push(u8::from(list > 0));
+            lst.extend_from_slice(&[0; 8]);
+            lst.extend_from_slice(&[0; 9]); // ixchFollow: a tab; dxaIndentSav, unused
+            let mut pap = vec![];
+            for (sprm, twips) in [(0x840Fu16, 360 * (level as i16 + 1)), (0x8411, -360)] {
+                pap.extend_from_slice(&sprm.to_le_bytes());
+                pap.extend_from_slice(&twips.to_le_bytes());
+            }
+            lst.extend_from_slice(&[0, pap.len() as u8, 0, 0]); // cbGrpprlChpx, cbGrpprlPapx, ilvlRestartLim, grfhic
+            lst.extend_from_slice(&pap);
+            lst.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            lst.extend(text.iter().flat_map(|u| u.to_le_bytes()));
+        }
+    }
+    let mut lfo = (lists.len() as u32 + 1).to_le_bytes().to_vec();
+    for (lsid, changed) in std::iter::once((1, 0)).chain(lists.iter().map(|l| (l.within + 2, 1))) {
+        lfo.extend_from_slice(&lsid.to_le_bytes());
+        lfo.extend_from_slice(&[0; 8]);
+        lfo.extend_from_slice(&[changed, 0, 0, 0]);
+    }
+    // An LFOData for each, with the LFOLVL: iStartAt, iLvl and fStartAt.
+    lfo.extend_from_slice(&[0xFF; 4]);
+    for l in lists {
+        lfo.extend_from_slice(&[0xFF; 4]);
+        lfo.extend_from_slice(&l.start.to_le_bytes());
+        lfo.extend_from_slice(&[l.level | 0x10, 0, 0, 0]);
+    }
+    (lst, len, lfo)
 }
 
 /// A Plc of (cp, u16) pairs: n entries → n+1 cps then n 2-byte payloads.
@@ -592,7 +635,7 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
         flat.push(title, &Chp { bold: true, hps: 44, ..Default::default() });
         flat.mark(0x0D, Pap { jc: 1, outline: Some(0), ..Default::default() });
     }
-    flat.blocks(&doc.blocks);
+    flat.blocks(&doc.blocks, 0, None);
     if flat.paras.last().is_none_or(|p| flat.text[p.0] != 0x0D) {
         flat.mark(0x0D, Pap::default());
     }
@@ -730,8 +773,9 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
         new.push((AND_TXT,place(&atn_start.iter().flat_map(|cp|cp.to_le_bytes()).collect::<Vec<_>>(),&mut table)));
         for (index,bytes) in crate::doc_comments::tables(&flat.comments,&flat.and_refs,&comment_ranges,ccp_main as u32) {new.push((index,place(&bytes,&mut table)));}
     }
-    new.push((PLF_LST, place(&plf_lst(), &mut table)));
-    new.push((PLF_LFO, place(&plf_lfo(), &mut table)));
+    let (lst, lst_len, lfo) = list_tables(&flat.lists);
+    new.push((PLF_LST, (place(&lst, &mut table).0, lst_len as u32)));
+    new.push((PLF_LFO, place(&lfo, &mut table)));
     for i in 0..count {
         let o = pairs + i * 8;
         if let Some((_, (f, l))) = new.iter().find(|n| n.0 == i) {
@@ -784,6 +828,103 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::core::{ordered_marker, ordered_number};
+
+    /// The items with their markers, nested ones after ">", and other text.
+    fn outline(bs: &[Block], depth: usize) -> Vec<String> {
+        let mut out = vec![];
+        for (i, b) in bs.iter().enumerate() {
+            let marker = match b.kind { BlockKind::Ordered { .. } => ordered_marker(ordered_number(bs, i), depth) + " ", BlockKind::Bullet => "• ".into(), _ => String::new() };
+            out.push(format!("{}{marker}{}", ">".repeat(depth), b.text.text));
+            out.extend(outline(&b.children, if b.kind.is_list() { depth + 1 } else { depth }));
+        }
+        out
+    }
+
+    /// Word counts a list on over what stands between its items, so a list that begins again,
+    /// or with a number of its own, is another one in the file.
+    #[test]
+    fn every_list_has_its_own_numbers() {
+        let item = |t: &str| Block::new(BlockKind::Ordered { seq: None }, RichText::plain(t));
+        let at = |n: u32, t: &str| Block::new(BlockKind::Ordered { seq: Some(n) }, RichText::plain(t));
+        let dot = |t: &str| Block::new(BlockKind::Bullet, RichText::plain(t));
+        let doc = Document { blocks: vec![
+            item("a"), item("b").with_children(vec![item("ba"), item("bb").with_children(vec![item("bba")]), at(5, "be")]), item("c").with_children(vec![item("ca"), dot("c•").with_children(vec![item("c•a")])]),
+            Block::text("x"), item("a"), item("b"), Block::text("y"), at(3, "c"), item("d"), at(9, "i"), dot("•").with_children(vec![dot("••"), item("•a"), item("•b")]), item("a"),
+        ], ..Default::default() };
+        let back = crate::doc::import(&export(&doc)).unwrap();
+        assert_eq!(outline(&back.blocks, 0), outline(&doc.blocks, 0));
+        assert_eq!(outline(&back.blocks, 0)[..8], ["1. a", "2. b", ">a. ba", ">b. bb", ">>i. bba", ">e. be", "3. c", ">a. ca"]);
+        // A list in a 引用 in an item, of which only the text is kept.
+        let doc = Document { blocks: vec![item("a").with_children(vec![Block::new(BlockKind::Quote, RichText::default()).with_children(vec![at(4, "q"), item("r")])]), item("b")], ..Default::default() };
+        assert_eq!(outline(&crate::doc::import(&export(&doc)).unwrap().blocks, 0), ["1. a", "4. q", "5. r", "2. b"]);
+        // What a file can have no list for has its number in the text.
+        let many = Document { blocks: (0..MAX_LFO).flat_map(|i| [item(&format!("n{i}")), Block::text("x")]).collect(), ..Default::default() };
+        let back = crate::doc::import(&export(&many)).unwrap();
+        assert_eq!((outline(&back.blocks[MAX_LFO * 2 - 4..], 0)), ["1. n2044", "x", "1. n2045", "x"]);
+        assert!(matches!(back.blocks[MAX_LFO * 2 - 4].kind, BlockKind::Ordered { .. }) && matches!(back.blocks[MAX_LFO * 2 - 2].kind, BlockKind::Text));
+    }
+
+    /// A cell has paragraphs like the body: lists with their numbers and levels, what is in a
+    /// 引用, and tables of its own.
+    #[test]
+    fn cells_keep_their_paragraphs() {
+        let item = |t: &str| Block::new(BlockKind::Ordered { seq: None }, RichText::plain(t));
+        let dot = |t: &str| Block::new(BlockKind::Bullet, RichText::plain(t));
+        let table = |rows: Vec<Vec<Vec<Block>>>| crate::legacy::cells_table_block(rows);
+        let mut title = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("题"));
+        title.align = Align::Center;
+        let inner = table(vec![vec![vec![item("x"), item("y")], vec![Block::text("")]], vec![vec![table(vec![vec![vec![Block::text("最里")]]])], vec![dot("z")]]]);
+        let doc = Document { blocks: vec![
+            item("一"), item("二"),
+            table(vec![
+                vec![vec![title, item("a").with_children(vec![dot("a•"), item("aa")]), item("b")], vec![Block::text("甲"), Block::text(""), Block::text("乙\n丙")]],
+                vec![vec![Block::new(BlockKind::Quote, RichText::default()).with_children(vec![Block::text("引"), item("q")])], vec![Block::text("前"), inner, Block::text("后")]],
+            ]),
+            Block::new(BlockKind::Ordered { seq: Some(3) }, RichText::plain("三")), item("四"),
+        ], ..Default::default() };
+        let back = crate::doc::import(&export(&doc)).unwrap();
+        fn cells(b: &Block) -> Vec<Vec<Vec<String>>> {
+            let BlockKind::Table(t) = &b.kind else { panic!("a table, not {:?}", b.kind) };
+            t.rows.iter().map(|r| r.iter().map(|c| outline(&c.blocks, 0)).collect()).collect()
+        }
+        assert_eq!(outline(&back.blocks, 0), ["1. 一", "2. 二", "", "3. 三", "4. 四"]);
+        assert_eq!(cells(&back.blocks[2]), [
+            [vec!["题", "1. a", ">• a•", ">a. aa", "2. b"], vec!["甲", "", "乙\n丙"]],
+            [vec!["引", "1. q"], vec!["前", "", "后"]],
+        ].map(|r| r.map(|c| c.into_iter().map(String::from).collect::<Vec<_>>()).to_vec()));
+        let BlockKind::Table(t) = &back.blocks[2].kind else { unreachable!() };
+        assert!(matches!((&t.rows[0][0].blocks[0].kind, t.rows[0][0].blocks[0].align), (BlockKind::Heading { level: 2, .. }, Align::Center)));
+        let inner = &t.rows[1][1].blocks[1];
+        assert_eq!(cells(inner), [[vec!["1. x", "2. y"], vec![""]], [vec![""], vec!["• z"]]].map(|r| r.map(|c| c.into_iter().map(String::from).collect::<Vec<_>>()).to_vec()));
+        let BlockKind::Table(t) = &inner.kind else { unreachable!() };
+        assert_eq!(cells(&t.rows[1][0].blocks[0]), [[["最里".to_string()]]]);
+        assert_eq!(outline(&crate::doc::import(&export(&back)).unwrap().blocks, 0), outline(&back.blocks, 0));
+    }
+
+    /// The tables of the lists as [MS-DOC] has them: the LVLs after all LSTFs, which alone
+    /// count as the PlfLst, and lists that share their numbers but where one begins again.
+    #[test]
+    fn list_tables_are_as_word_has_them() {
+        let list = |level, start, within| List { level, start, within };
+        let (lst, len, lfo) = list_tables(&[list(0, 1, 0), list(1, 7, 1), list(0, 3, 0)]);
+        assert_eq!((len, lst.len(), lfo.len()), (2 + 3 * 28, 2 + 3 * 28 + 9 * (28 + 8 + 2) * 3 + 9 * (2 + 4 + 4), 4 + 4 * 16 + 4 * 4 + 3 * 8));
+        // The second level of the third one: from 1, small letters, "%2.", its number first in the text.
+        let at = len + 9 * 40 + 9 * 42 + 42;
+        assert_eq!(&lst[at..at + 7], [1, 0, 0, 0, 4, 0, 1]);
+        assert_eq!(&lst[at + 36..at + 42], [2, 0, 1, 0, b'.', 0]);
+        // The third list, in a container: one level changed, the second, from 7.
+        assert_eq!((&lfo[4 + 32..4 + 36], lfo[4 + 32 + 12]), (&[3, 0, 0, 0][..], 1));
+        assert_eq!(&lfo[4 + 64 + 4 + 12..][..12], [255, 255, 255, 255, 7, 0, 0, 0, 0x11, 0, 0, 0]);
+        let read = |lfo: &[u8], items: &[(u16, usize)]| crate::doc::list_numbers(&[&lst[..], lfo].concat(), (0, len as u32), (lst.len() as u32, lfo.len() as u32), items);
+        assert_eq!(read(&lfo, &[(2, 0), (2, 0), (3, 1), (3, 1), (2, 0), (2, 1), (4, 0), (4, 0)]), [1, 2, 7, 8, 3, 1, 3, 4]);
+        // A file of Word's: two LFOs of one list, the second beginning again with 4.
+        let mut own = 2u32.to_le_bytes().to_vec();
+        for n in [0u8, 1] { own.extend_from_slice(&2u32.to_le_bytes()); own.extend_from_slice(&[0; 8]); own.extend_from_slice(&[n, 0, 0, 0]); }
+        own.extend_from_slice(&[0xFF; 8]);
+        own.extend_from_slice(&[4, 0, 0, 0, 0x10, 0, 0, 0]);
+        assert_eq!(read(&own, &[(1, 0), (1, 0), (1, 1), (2, 0), (2, 1), (2, 0), (1, 0)]), [1, 2, 1, 4, 1, 5, 6]);
+    }
 
     fn notes(doc: &Document) -> Vec<(bool,String)> {
         fn collect(bs: &[Block],out: &mut Vec<(bool,String)>) {

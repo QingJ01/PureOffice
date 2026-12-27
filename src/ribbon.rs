@@ -69,7 +69,8 @@ pub enum Ctl<V> {
     /// Controls side by side on one line.
     Row(Vec<Ctl<V>>),
     /// Anything else (font box, style gallery); `width` in classic layout.
-    Custom { width: f32, render: Rc<dyn Fn(&V, &mut Window, &mut Context<V>) -> AnyElement> },
+    /// `shows` is what `render` reads from the view.
+    Custom { width: f32, shows: Rc<dyn Fn(&V) -> String>, render: Rc<dyn Fn(&V, &mut Window, &mut Context<V>) -> AnyElement> },
     /// A split button: the face runs `cmd` (the last color, the usual
     /// border), the caret opens `items`; `big` draws it full height.
     Menu { cmd: Cmd<V>, items: Items<V>, big: bool },
@@ -194,6 +195,22 @@ pub struct Ribbon<V> {
     pub state: fn(&mut V) -> &mut RibbonState,
 }
 
+/// `build`'s Ribbon. Views ask for it every frame, and it never changes, but
+/// for the language its menus were written in.
+pub fn shared<V: 'static>(build: fn() -> Ribbon<V>) -> Rc<Ribbon<V>> {
+    use std::{any::{Any, TypeId}, cell::RefCell, collections::HashMap};
+    thread_local!(static BUILT: RefCell<HashMap<(TypeId, bool), Rc<dyn Any>>> = RefCell::default());
+    let key = (TypeId::of::<V>(), crate::settings::english());
+    if let Some(r) = BUILT.with_borrow(|b| b.get(&key).cloned()) { return r.downcast().unwrap() }
+    let r = Rc::new(build());
+    BUILT.with_borrow_mut(|b| b.insert(key, r.clone()));
+    r
+}
+
+/// How tall the Ribbon is, and a number that changes with anything it shows.
+/// `None` while a dropdown is open: draw it every frame.
+pub struct Look { pub height: f32, pub state: Option<u64> }
+
 /// A command as the title bar's search lists it.
 #[derive(Clone)]
 pub struct CmdInfo {
@@ -204,6 +221,28 @@ pub struct CmdInfo {
 }
 
 impl<V: 'static> Ribbon<V> {
+    /// Reads from `view` exactly what [`render`] does.
+    pub fn look(&self, view: &mut V) -> Look {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        fn walk<V>(c: &Ctl<V>, view: &V, h: &mut DefaultHasher) {
+            match c {
+                Ctl::Big(x) | Ctl::Small(x) | Ctl::Icon(x) | Ctl::Menu { cmd: x, .. } => (x.on.as_ref().is_some_and(|f| f(view)), command_enabled(&x.enabled, view)).hash(h),
+                Ctl::Col(v) | Ctl::Row(v) => v.iter().for_each(|c| walk(c, view, h)),
+                Ctl::Combo { value, .. } => value(view).hash(h),
+                Ctl::Custom { shows, .. } => shows(view).hash(h),
+            }
+        }
+        let st = (self.state)(view).clone();
+        let height = TABS_H + if st.simplified { SIMPLE_H } else { CLASSIC_H } + 6.;
+        let shown: Vec<bool> = self.tabs.iter().map(|t| t.show.is_none_or(|f| f(view))).collect();
+        // `render` leaves a contextual tab that is gone.
+        if st.open_menu.is_some() || st.open_group.is_some() || !shown.get(st.tab).copied().unwrap_or(false) { return Look { height, state: None } }
+        let mut h = DefaultHasher::new();
+        (st.tab, st.simplified, shown).hash(&mut h);
+        self.tabs[st.tab].groups.iter().flat_map(|g| &g.ctls).for_each(|c| walk(c, view, &mut h));
+        Look { height, state: Some(h.finish()) }
+    }
+
     pub fn infos(&self) -> Vec<CmdInfo> {
         let mut seen = std::collections::HashSet::new();
         self.commands().into_iter().filter(|c| seen.insert(c.label())).map(|c| CmdInfo { id: c.id, label: c.label(), icon: c.icon, keys: c.keys }).collect()

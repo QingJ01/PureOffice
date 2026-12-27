@@ -334,8 +334,9 @@ mod tests {
         for n in [0,1,2,0] {
             view.update(cx,|v,cx| {
                 v.step(1,"Phase 4 footer".into(),cx);
-                assert_eq!((v.hits.len(),v.hit,v.current()),(3,n,n));
             });
+            cx.run_until_parked();
+            view.update(cx,|v,_|assert_eq!((v.hits.len(),v.hit,v.current()),(3,n,n)));
             cx.update(|window,app|window.draw(app).clear());
             view.update(cx,|v,cx| {
                 assert_eq!(v.current(),n,"after drawing");

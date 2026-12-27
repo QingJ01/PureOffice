@@ -20,6 +20,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 pub const REL_OFFICE_DOCUMENT: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 pub const REL_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
@@ -169,12 +170,22 @@ impl ContentTypes {
     }
 }
 
+type ZipArchive = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
+
+/// Below this size compressing a part takes about as long as starting a thread.
+const LARGE_PART: usize = 128 * 1024;
+
+fn put(z: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]) {
+    let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o644);
+    if z.start_file(name, o).is_ok() { let _ = z.write_all(data); }
+}
+
 /// A package in memory: every part's bytes in archive order, and the
 /// parsed content types. Rels parts stay ordinary parts; [`Package::rels`]
-/// parses them on demand.
+/// parses them on demand. Copies of a package share the bytes.
 #[derive(Clone, Debug, Default)]
 pub struct Package {
-    pub parts: Vec<(String, Vec<u8>)>,
+    pub parts: Vec<(String, Arc<Vec<u8>>)>,
     pub content_types: ContentTypes,
 }
 
@@ -242,7 +253,7 @@ impl Package {
             if name == "[Content_Types].xml" {
                 ct = Some(ContentTypes::parse(&String::from_utf8_lossy(&b))?);
             } else {
-                parts.push((name, b));
+                parts.push((name, Arc::new(b)));
             }
         }
         // Hand-built and older producer zips sometimes omit the content
@@ -252,19 +263,45 @@ impl Package {
 
     /// The zip, content types first (the order Office writes and some
     /// readers expect), then every part in its current order.
-    pub fn write(&self) -> Vec<u8> {
+    pub fn write(&self) -> Vec<u8> { self.write_on(std::thread::available_parallelism().map_or(1, usize::from)) }
+
+    fn write_on(&self, threads: usize) -> Vec<u8> {
+        let mut packed = self.pack_large(threads);
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
-        let put = |z: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| {
-            let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o644);
-            if z.start_file(name, o).is_ok() {
-                let _ = z.write_all(data);
-            }
-        };
         put(&mut z, "[Content_Types].xml", self.content_types.to_xml().as_bytes());
-        for (n, b) in &self.parts {
-            put(&mut z, n, b);
+        for (i, (n, b)) in self.parts.iter().enumerate() {
+            let copied = packed.get_mut(i).and_then(Option::take).is_some_and(|mut a| a.by_index_raw(0).is_ok_and(|f| z.raw_copy_file(f).is_ok()));
+            if !copied { put(&mut z, n, b); }
         }
         z.finish().map(|c| c.into_inner()).unwrap_or_default()
+    }
+
+    /// The large parts compressed several at a time, each into an archive of
+    /// its own to copy its entry from. None where there is nothing to gain
+    /// (and all of them left out when that is everywhere).
+    fn pack_large(&self, threads: usize) -> Vec<Option<ZipArchive>> {
+        let mut large: Vec<usize> = (0..self.parts.len()).filter(|&i| self.parts[i].1.len() >= LARGE_PART).collect();
+        let threads = threads.min(large.len());
+        if threads < 2 { return vec![] }
+        // The largest first, so that none of them is left for the end.
+        large.sort_by_key(|&i| std::cmp::Reverse(self.parts[i].1.len()));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut done = vec![];
+            while let Some(&i) = large.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+                put(&mut z, &self.parts[i].0, &self.parts[i].1);
+                if let Ok(a) = z.finish() && let Ok(a) = zip::ZipArchive::new(a) && a.len() == 1 { done.push((i, a)); }
+            }
+            done
+        };
+        let mut out: Vec<Option<ZipArchive>> = self.parts.iter().map(|_| None).collect();
+        std::thread::scope(|s| {
+            // A thread that cannot be had is done without.
+            let started: Vec<_> = (0..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok()).collect();
+            for (i, a) in started.into_iter().filter_map(|t| t.join().ok()).flatten() { out[i] = Some(a); }
+        });
+        out
     }
 
     /// Serialize and validate the ZIP structure and default declared-byte budgets.
@@ -316,7 +353,7 @@ impl Package {
         if let Some(t) = content_type {
             self.content_types.overrides.insert(p.clone(), t.to_string());
         }
-        let bytes = bytes.into();
+        let bytes = Arc::new(bytes.into());
         match self.parts.iter_mut().find(|(n, _)| *n == p) {
             Some(slot) => slot.1 = bytes,
             None => self.parts.push((p, bytes)),
@@ -327,7 +364,7 @@ impl Package {
         let p = part.trim_start_matches('/');
         self.content_types.overrides.remove(p);
         let i = self.parts.iter().position(|(n, _)| n == p)?;
-        Some(self.parts.remove(i).1)
+        Some(Arc::unwrap_or_clone(self.parts.remove(i).1))
     }
 
     /// Make sure an extension has a default content type (media parts).
@@ -558,6 +595,22 @@ mod tests {
 
         let checked=p.write_checked().unwrap();
         assert_eq!(Package::read(&checked).unwrap().get("tiny.bin"),Some(&[1,2,3,4,5,6,7,8][..]));
+    }
+
+    /// Large parts are compressed on threads: the zip is the same to the byte.
+    #[test]
+    fn large_parts_are_written_the_same_on_any_number_of_threads() {
+        let mut seed = 7u32;
+        let mut noise = |n: usize, mask: u8| -> Vec<u8> { (0..n).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as u8 & mask }).collect() };
+        let mut p = Package::new();
+        for (name, size) in [("a.xml", 100), ("b.bin", LARGE_PART), ("表/c.xml", 3 * LARGE_PART + 1), ("d.xml", LARGE_PART - 1), ("e.bin", 0), ("f.bin", 2 * LARGE_PART), ("g.xml", LARGE_PART + 77)] { p.put(name, noise(size, if name.ends_with("xml") { 15 } else { 255 }), None); }
+        // A name twice: the first is written, as ever.
+        p.parts.push(("b.bin".into(), noise(LARGE_PART + 5, 255).into()));
+        let serial = p.write_on(1);
+        assert_eq!(p.pack_large(3).iter().flatten().count(), 5);
+        for threads in [2, 3, 16] { assert!(p.write_on(threads) == serial, "{threads} threads"); }
+        let back = Package::read(&serial).unwrap();
+        assert!(back.parts == p.parts[..7]);
     }
 
     #[test]

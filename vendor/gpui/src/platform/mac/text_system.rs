@@ -817,6 +817,13 @@ pub fn check_fallback_glyphs(text: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// pureoffice: a text system with this Mac's fonts, for tests of what is
+/// drawn. (GPUI's test windows have none.)
+#[doc(hidden)]
+pub fn mac_text_system() -> crate::WindowTextSystem {
+    crate::WindowTextSystem::new(Arc::new(crate::TextSystem::new(Arc::new(MacTextSystem::new()))))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{FontRun, GlyphId, MacTextSystem, PlatformTextSystem, font, px};

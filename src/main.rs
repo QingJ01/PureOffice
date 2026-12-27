@@ -13,6 +13,7 @@ mod guides;
 mod clipboard;
 mod compatibility;
 mod save_conflict;
+mod saving;
 mod fonts;
 #[cfg(feature = "devtools")]
 mod devtools;
@@ -188,7 +189,7 @@ fn main() {
         office::set_menus(cx);
         update::init(cx);
         open_main_window(scripted, cx);
-        cx.on_app_quit(|cx| { quick_note::persist(cx); async {} }).detach();
+        cx.on_app_quit(|cx| { quick_note::persist(cx); saving::finish_all(); async {} }).detach();
         cx.on_window_closed(move |cx| {
             quick_note::persist(cx);
             if (!quick_enabled || !cfg!(target_os = "macos")) && cx.windows().is_empty() {

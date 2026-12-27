@@ -1,7 +1,7 @@
-use statrs::distribution::{Continuous, ContinuousCDF, FisherSnedecor};
-
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile;
 use crate::functions::statistical::t_dist::sample_var;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -102,18 +102,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        // pureoffice: statrs is wrong for a large df1 or df2
+        let result = tails::fisher(Part::of(cumulative), x, df1, df2);
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -161,19 +151,9 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        // Right-tail probability: P(F > x) = 1 - CDF(x)
-        let result = 1.0 - dist.cdf(x);
+        // Right-tail probability: P(F > x)
+        // pureoffice: statrs is wrong for a large df1 or df2
+        let result = tails::fisher(Part::Upper, x, df1, df2);
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
             return CalcResult::new_error(
@@ -221,18 +201,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        let x = dist.inverse_cdf(p);
+        // pureoffice: the solver of statrs never returns for a large df1 or df2
+        let x = quantile::fisher(p, 1.0 - p, df1, df2);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "Invalid result for F.INV".to_string());
         }
@@ -274,19 +244,9 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
         // p is right-tail: p = P(F > x) = 1 - CDF(x)
-        let x = dist.inverse_cdf(1.0 - p);
+        // pureoffice: the solver of statrs never returns for a large df1 or df2
+        let x = quantile::fisher(1.0 - p, p, df1, df2);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -389,19 +349,9 @@ impl<'a> Model<'a> {
             std::mem::swap(&mut df1, &mut df2);
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution in F.TEST".to_string(),
-                );
-            }
-        };
-
         // One-tailed right-tail probability
-        let tail = 1.0 - dist.cdf(f);
+        // pureoffice: statrs is wrong for a large df1 or df2
+        let tail = tails::fisher(Part::Upper, f, df1, df2);
         // F.TEST is two-tailed: p = 2 * tail (with F >= 1)
         let mut p = 2.0 * tail;
 

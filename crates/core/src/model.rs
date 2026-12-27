@@ -757,7 +757,19 @@ impl Table {
         })
     }
 
+    /// Every row is new, or every row is deleted, in one change or in several, whatever the table's shape.
+    pub fn all_rows_revised(&self) -> Option<&Tracked> {
+        let first = self.row_revisions.first()?.as_ref()?;
+        (self.row_revisions_aligned() && self.row_revisions.iter().all(|r| r.as_ref().is_some_and(|r| r.kind == first.kind))).then_some(first)
+    }
+
+    /// The same by one author at one time: the table itself is new, or deleted.
+    pub fn whole_revision(&self) -> Option<&Tracked> {
+        self.all_rows_revised().filter(|first| self.row_revisions.iter().flatten().all(|r| (&r.author, &r.date) == (&first.author, &first.date)))
+    }
+
     pub fn row_revision_shape_valid(&self) -> bool {
+        if self.all_rows_revised().is_some() { return self.ncols() > 0 && !self.has_column_revisions() && self.rows.iter().all(|row| row.len() == self.ncols()); }
         if !self.row_revisions_aligned() || self.rows.is_empty() || self.ncols() == 0
             || self.rows.iter().any(|row| row.len() != self.ncols() || row.iter().any(|cell| cell.colspan != 1 || cell.rowspan != 1))
             || self.row_revisions.iter().enumerate().any(|(row, marker)| row < self.header_rows && marker.is_some())
@@ -1519,8 +1531,33 @@ impl Countdown {
 /// Default, even, first; each pair is header then footer.
 pub type SectionHeaderFooterRefs = [Option<String>; 6];
 
+/// A block of a document: a shared handle on its [`BlockData`]. Cloning one
+/// (so cloning a whole document: an undo step, the copy a save writes) only
+/// counts another owner; the first change to a shared block, its children and
+/// table cells included, copies that block and leaves the other owners' alone.
+/// Two handles on the same data are therefore always equal ([`Block::same`]).
+#[derive(Clone)]
+pub struct Block(std::sync::Arc<BlockData>);
+
+impl std::ops::Deref for Block {
+    type Target = BlockData;
+    fn deref(&self) -> &BlockData { &self.0 }
+}
+
+impl std::ops::DerefMut for Block {
+    fn deref_mut(&mut self) -> &mut BlockData { std::sync::Arc::make_mut(&mut self.0) }
+}
+
+impl PartialEq for Block {
+    fn eq(&self, other: &Self) -> bool { self.same(other) || *self.0 == *other.0 }
+}
+
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct Block {
+pub struct BlockData {
     pub id: BlockId,
     pub kind: BlockKind,
     pub text: RichText,
@@ -1664,6 +1701,10 @@ pub struct StyleDef {
     pub indent_first: Option<f32>,
 }
 
+impl From<BlockData> for Block {
+    fn from(data: BlockData) -> Self { Block(std::sync::Arc::new(data)) }
+}
+
 impl Block {
     /// 独立成行 (DOCX `m:oMathPara`): an equation alone in its paragraph,
     /// centred or at the right.
@@ -1672,8 +1713,15 @@ impl Block {
             && self.text.spans().all(|(_, m)| m.inline.as_ref().is_some_and(|o| o.equation().is_some()))
     }
 
+    /// Whether both are the same data, not only equal: one was cloned from the
+    /// other and neither changed since. Costs one comparison.
+    pub fn same(&self, other: &Block) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
+
+    /// The data, moved out when nothing else shares it.
+    pub fn into_data(self) -> BlockData { std::sync::Arc::unwrap_or_clone(self.0) }
+
     pub fn new(kind: BlockKind, text: RichText) -> Self {
-        Block {
+        BlockData {
             id: BlockId::new(),
             kind,
             text,
@@ -1688,6 +1736,7 @@ impl Block {
             move_revision: None,
             ext: None,
         }
+        .into()
     }
 
     pub fn ext(&self) -> ParaExt { self.ext.as_deref().cloned().unwrap_or_default() }
@@ -1788,18 +1837,24 @@ impl Default for Document {
 }
 
 /// Visit every RichText in the block tree, including table cells (the only
-/// place nested text lives outside `Block.children`).
+/// place nested text lives outside `Block.children`). Blocks whose text stays
+/// as it was stay shared.
 pub fn each_text_mut(blocks: &mut [Block], f: &mut dyn FnMut(&mut RichText)) {
+    fn each(list: &[Block], f: &mut dyn FnMut(&mut RichText)) -> Option<Vec<Block>> {
+        let mut own = list.to_vec();
+        each_text_mut(&mut own, f);
+        own.iter().zip(list).any(|(a, b)| !a.same(b)).then_some(own)
+    }
     for b in blocks {
-        f(&mut b.text);
-        if let BlockKind::Table(t) = &mut b.kind {
-            for row in &mut t.rows {
-                for cell in row {
-                    each_text_mut(&mut cell.blocks, f);
-                }
-            }
+        let mut text = b.text.clone();
+        f(&mut text);
+        if text != b.text { b.text = text; }
+        let cells: Vec<(usize, usize)> = if let BlockKind::Table(t) = &b.kind { t.rows.iter().enumerate().flat_map(|(r, row)| (0..row.len()).map(move |c| (r, c))).collect() } else { vec![] };
+        for (r, c) in cells {
+            let BlockKind::Table(t) = &b.kind else { break };
+            if let Some(own) = each(&t.rows[r][c].blocks, f) && let BlockKind::Table(t) = &mut b.kind { t.rows[r][c].blocks = own; }
         }
-        each_text_mut(&mut b.children, f);
+        if let Some(own) = each(&b.children, f) { b.children = own; }
     }
 }
 
@@ -1848,6 +1903,20 @@ pub fn comment_anchor(blocks: &[Block], id: &str) -> Option<(BlockId, std::ops::
         }
     }
     None
+}
+
+/// Every comment's anchor in `blocks`, in the order `comment_anchor` finds them: the first one with
+/// an id is that comment's.
+pub fn comment_anchors(blocks: &[Block], out: &mut Vec<(String, BlockId, std::ops::Range<usize>)>) {
+    for b in blocks {
+        let from = out.len();
+        for (r, m) in b.text.spans() {
+            let Some(id) = m.comment.as_deref() else { continue };
+            match out[from..].iter_mut().find(|a| a.0 == id) { Some(a) => a.2.end = r.end, None => out.push((id.to_string(), b.id, r)) }
+        }
+        if let BlockKind::Table(t) = &b.kind { for cell in t.rows.iter().flatten() { comment_anchors(&cell.blocks, out); } }
+        comment_anchors(&b.children, out);
+    }
 }
 
 /// An @文档 mention: the document it points at, the block holding it, and

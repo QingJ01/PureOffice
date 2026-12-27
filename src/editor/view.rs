@@ -1760,8 +1760,8 @@ impl Editor {
             }
             self.core.selected_text()
         };
-        let xml = docxml::serialize(&Document { blocks, ..Default::default() });
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, xml));
+        let clip = crate::clipboard::of(&Document { blocks, ..Default::default() });
+        crate::clipboard::write(crate::clipboard::Clip { text: Some(text), ..clip }, cx);
         true
     }
 
@@ -1801,24 +1801,7 @@ impl Editor {
         if !self.guard(window, cx) {
             return;
         }
-        let fake = crate::clipboard::FAKE_CLIPBOARD.lock().unwrap().clone();
-        let item = if fake.is_some() { None } else { cx.read_from_clipboard() };
-        let (text, meta, image) = match (&fake, &item) {
-            (Some((_, t)), _) => (Some(t.clone()), None, None),
-            (None, Some(item)) => {
-                let s = item.entries().iter().find_map(|e| match e {
-                    ClipboardEntry::String(s) => Some(s),
-                    _ => None,
-                });
-                let images: Vec<_> = item.entries().iter().filter_map(|e| match e {
-                    ClipboardEntry::Image(img) => Some(img),
-                    _ => None,
-                }).collect();
-                let image = (!images.is_empty()).then_some(images);
-                (s.map(|s| s.text().clone()), s.and_then(|s| s.metadata_json::<String>()), image)
-            }
-            (None, None) => return,
-        };
+        let crate::clipboard::Clip { text, doc, html, images, .. } = crate::clipboard::read(cx);
         if self.core.in_block_mode() {
             // Paste after the selected blocks.
             if let Some(last) = self.core.block_sel_ids().last().copied() {
@@ -1828,13 +1811,8 @@ impl Editor {
         }
         let head = self.core.sel.head.block;
         let rich_target = head != TITLE && !self.core.is_code(head);
-        let internal = meta.and_then(|xml| docxml::parse(&xml).ok()).filter(|d| !d.blocks.is_empty());
-        let html = match &fake {
-            Some((h, _)) => h.clone(),
-            None if !plain && internal.is_none() && rich_target => crate::clipboard::clipboard_html(),
-            None => None,
-        };
-        let html = html.filter(|_| !plain && rich_target).map(|h| {
+        let internal = doc.and_then(|xml| docxml::parse(&xml).ok()).filter(|d| !d.blocks.is_empty());
+        let html = html.filter(|_| !plain && internal.is_none() && rich_target).map(|h| {
             let mut b = crate::paste::html_to_blocks(&h);
             super::image::localize_pasted_images(&mut b);
             b
@@ -1855,25 +1833,19 @@ impl Editor {
             if let Some(s) = text.filter(|s| !s.is_empty()) {
                 self.core.paste_markdown(&s);
             }
-        } else if let Some(d) = internal {
+        } else if let Some(mut d) = internal {
+            // (文字 has its pictures in the app's own folder.)
+            super::image::localize_images_in(&crate::store::Store::assets_dir(), Some(&crate::store::Store::root_dir()), &mut d.blocks);
             self.core.paste_blocks(d.blocks);
-        } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(image.is_some() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
+        } else if let Some(b) = html.filter(|b| !b.is_empty() && !restates(b) && !(!images.is_empty() && b.iter().all(|b| matches!(b.kind, BlockKind::Image { .. })))) {
             self.core.paste_blocks(b);
         } else if let Some(s) = text.filter(|s| !s.is_empty()) {
             self.core.paste_markdown(&s);
-        } else if let Some(images) = image {
+        } else {
             // Several copied image files paste one after another.
-            for img in images {
-                let ext = match img.format {
-                    ImageFormat::Jpeg => "jpg",
-                    ImageFormat::Gif => "gif",
-                    ImageFormat::Webp => "webp",
-                    ImageFormat::Svg => "svg",
-                    ImageFormat::Bmp => "bmp",
-                    ImageFormat::Tiff => "tiff",
-                    _ => "png",
-                };
-                self.insert_image_bytes(&img.bytes, ext, window, cx);
+            for img in &images {
+                let (bytes, ext) = crate::clipboard::image_file(img);
+                self.insert_image_bytes(&bytes, ext, window, cx);
             }
         }
         if let Some(msg) = self.core.notice.take() {

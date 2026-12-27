@@ -36,9 +36,11 @@
 //! read was two hashes and two jumps to unrelated places in memory, which on a
 //! large sheet cost more than running the formulas.
 
-mod chunks;
+pub(crate) mod changes;
+pub(crate) mod chunks;
 mod row;
 mod saved;
+pub(crate) mod stamp;
 #[cfg(test)]
 mod test;
 

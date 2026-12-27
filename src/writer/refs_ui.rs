@@ -85,6 +85,7 @@ impl WriterView {
         let Some((_, target)) = v.list("target").and_then(|i| self.ref_targets().into_iter().nth(i)) else { return };
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         let what = v.choice("what");
+        self.all_pages(window, cx);
         self.core.begin_edit_batch();
         let name = match &target {
             RefTarget::Bookmark(n) => Some(n.clone()),
@@ -102,7 +103,6 @@ impl WriterView {
         });
         self.core.end_edit_batch();
         if inserted { self.changed(cx); } else { self.show_track_error(cx); }
-        let _ = window;
     }
 
     /// The page a bookmark starts on (1-based), from the current layout.

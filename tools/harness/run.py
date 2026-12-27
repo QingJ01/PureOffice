@@ -4,6 +4,7 @@ usage: python3 tools/harness/run.py <script.txt> [lib_dir] [work_dir]
   lib_dir  default: tools/harness/lib_clean  (copied fresh every run, never mutated)
   work_dir default: /tmp/fdl-run             (shots/*.png and `log` land here)
   FDL_BIN  default: target/release/pureoffice of this checkout
+  FDL_OPEN a document to open at the start; the run works on a copy of it
 Bench numbers: grep -a bench <work_dir>/log
 """
 import os, shutil, subprocess, sys
@@ -24,4 +25,8 @@ env = {'HOME': os.path.expanduser('~'), 'PURE_OFFICE_HOME': lib, 'FDL_SCRIPT': s
        'FDL_SHOTS': work, 'PATH': '/opt/homebrew/bin:/usr/bin:/bin'}
 for k in ('FDL_TRACE', 'FDL_NOPARK', 'FDL_WINDOW_CAPTURE', 'FDL_NOBLINK', 'FDL_RECORD_FPS'):
     if k in os.environ: env[k] = os.environ[k]
-subprocess.run(binary, env=env, cwd=work, stdout=open(os.path.join(work, 'log'), 'w'), stderr=subprocess.STDOUT)
+args = [binary]
+if os.environ.get('FDL_OPEN'): args.append(shutil.copy(os.environ['FDL_OPEN'], work))
+for k in ('PURE_OFFICE_AUTOSAVE_SECS',):
+    if k in os.environ: env[k] = os.environ[k]
+subprocess.run(args, env=env, cwd=work, stdout=open(os.path.join(work, 'log'), 'w'), stderr=subprocess.STDOUT)

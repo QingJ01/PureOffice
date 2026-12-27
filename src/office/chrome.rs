@@ -7,6 +7,7 @@ use crate::fluent;
 use pureoffice_opc::{Family, FileKind};
 
 pub const TITLE_H: f32 = 40.;
+pub const STATUS_H: f32 = 26.;
 
 /// Components the start page and the ＋ menu offer (the rest arrive with
 /// their milestones).
@@ -106,6 +107,11 @@ impl OfficeWindow {
             .when(!on, |d| d.text_color(fluent::text_secondary()).hover(|d| d.bg(fluent::hover())))
     }
 
+    /// What the strip of tabs is scrolled for: the active tab, how many there are, the window's width.
+    pub(super) fn tabs_now(&self, window: &Window) -> (Option<usize>, usize, i32) {
+        (self.active, self.tabs.len(), f32::from(window.viewport_size().width) as i32)
+    }
+
     pub(super) fn title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let on_home = self.active.is_none() && !self.backstage;
         // A narrow window gives its room to the tabs: words beside icons go,
@@ -115,7 +121,7 @@ impl OfficeWindow {
         // The active tab comes into view when it or the window changes, not
         // while the user scrolls. Twice: the first frame still goes by the
         // strip's old size.
-        let shown = (self.active, self.tabs.len(), vw as i32);
+        let shown = self.tabs_now(window);
         if self.tab_shown != shown { (self.tab_shown, self.tab_follow) = (shown, 2); }
         if self.tab_follow > 0 {
             self.tab_follow -= 1;
@@ -616,37 +622,30 @@ impl OfficeWindow {
     }
 
     /// `narrow`: the zoom buttons matter more than the language and the format.
+    /// What the status bar shows, for the tests: once per frame, drawn again or not.
+    #[cfg(test)]
+    pub(super) fn sample_status(&self, cx: &Context<Self>) {
+        let (Some(st), Some(tab)) = (&self.status_line, self.active_tab()) else { return };
+        let mut samples=self.shell_zoom_samples.borrow_mut();
+        if let Some(budget)=self.shell_zoom_budget.get() {
+            assert!(samples.len()<budget,"shell status exceeded synthetic sample budget per transition");
+        }
+        let (viewport,needs_draw)=self.shell_frame_context.get();
+        let effective=self.status(cx).unwrap().zoom;
+        eprintln!("GPUI_TEST_SYNTHETIC_FRAME sample={} previous_label={:?} label={} effective_at_label={} viewport={:?} needs_draw_at_render={}",samples.len()+1,samples.last().map(|s|s.0),st.zoom,effective,viewport,needs_draw);
+        samples.push((st.zoom,effective,viewport,needs_draw));
+        super::status_test_capture::record(format!("{:?}",cx.entity_id()),format!("{:?}",tab.view.view().entity_id()),st.items.iter().map(ToString::to_string).collect());
+    }
+
     pub(super) fn fluent_status(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.backstage {
-            return None;
-        }
-        let st = self.status(cx)?;
-        #[cfg(test)]
-        {
-            let mut samples=self.shell_zoom_samples.borrow_mut();
-            if let Some(budget)=self.shell_zoom_budget.get() {
-                assert!(samples.len()<budget,"shell status exceeded synthetic sample budget per transition");
-            }
-            let (viewport,needs_draw)=self.shell_frame_context.get();
-            let effective=self.status(cx).unwrap().zoom;
-            eprintln!("GPUI_TEST_SYNTHETIC_FRAME sample={} previous_label={:?} label={} effective_at_label={} viewport={:?} needs_draw_at_render={}",samples.len()+1,samples.last().map(|s|s.0),st.zoom,effective,viewport,needs_draw);
-            samples.push((st.zoom,effective,viewport,needs_draw));
-        }
-        #[cfg(test)]
-        if let Some(tab)=self.active.and_then(|ix| self.tabs.get(ix)) {
-            super::status_test_capture::record(
-                format!("{:?}",cx.entity_id()),
-                format!("{:?}",tab.view.view().entity_id()),
-                st.items.iter().map(ToString::to_string).collect(),
-            );
-        }
+        let st = self.status_line.as_ref()?;
         let btn = |id: &'static str, icon: &'static str, tip: &'static str| {
             div().id(id).size(px(22.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).tip(tip, None).child(fluent::icon(icon, 14., fluent::text_secondary()))
         };
         Some(
             div()
                 .w_full()
-                .h(px(26.))
+                .h(px(STATUS_H))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -655,10 +654,10 @@ impl OfficeWindow {
                 .bg(fluent::window_bg())
                 .text_size(px(11.))
                 .text_color(fluent::text_secondary())
-                .children(st.items.into_iter().map(ui_text))
+                .children(st.items.iter().cloned().map(ui_text))
                 .child(div().flex_1())
-                .when(!narrow, |d| d.child(ui_text(st.language)).child(ui_text(st.kind)))
-                .child(ui_text(st.save))
+                .when(!narrow, |d| d.child(ui_text(st.language.clone())).child(ui_text(st.kind)))
+                .child(ui_text(st.save.clone()))
                 .child(btn("st-out", "zoom_out", crate::settings::tr("缩小", "Zoom out")).on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomOut, window, cx))))
                 .child(div().w(px(36.)).flex().justify_center().child(ui_text(format!("{}%", st.zoom))))
                 .child(btn("st-in", "zoom_in", crate::settings::tr("放大", "Zoom in")).on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomIn, window, cx))))
@@ -733,6 +732,42 @@ mod shell_tests {
         draw(cx);
         cx.simulate_keystrokes("cmd-t");
         cx.update(|_, app| assert!(!office.read(app).backstage && office.read(app).tabs.len() == 4));
+    }
+
+    /// The strips keep their last drawing while nothing they show changes, and
+    /// what they show is never behind the document.
+    #[gpui::test]
+    fn the_shell_is_drawn_again_when_what_it_shows_changes(cx: &mut TestAppContext) {
+        use crate::office::strip::drawn;
+        let (office, cx) = open(cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        new_of(&office, Family::Writer, cx);
+        // Any change to the window makes a frame; which strips does it draw?
+        let frame = |cx: &mut VisualTestContext, change: &mut dyn FnMut(&mut OfficeWindow, &mut gpui::Window, &mut gpui::Context<OfficeWindow>)| {
+            drawn::take();
+            cx.update(|window, app| office.update(app, |w, cx| { change(w, window, cx); cx.notify(); }));
+            draw(cx);
+            drawn::take()
+        };
+        for _ in 0..4 { frame(cx, &mut |_, _, _| {}); }
+        for _ in 0..3 { assert_eq!(frame(cx, &mut |_, _, _| {}), "", "nothing changed"); }
+        // The first letter: a word more, and the title has its dot.
+        let typed = frame(cx, &mut |w, _, cx| { w.active_writer_for_test().update(cx, |v, cx| v.insert_text("甲", cx)); });
+        assert!(typed.contains('T') && typed.contains('S'), "{typed}");
+        assert_eq!(frame(cx, &mut |_, _, _| {}), "");
+        // A Ribbon button that shows whether it is on.
+        let at = cx.debug_bounds("rb-b").expect("found in a frame that drew no Ribbon").center();
+        drawn::take();
+        cx.simulate_click(at, Modifiers::default());
+        draw(cx);
+        assert!(drawn::take().contains('R'), "bold is on");
+        // Another look, another language, another document.
+        for dark in [true, false] { assert_eq!(crate::theme::looking(dark, || frame(cx, &mut |_, _, _| {})), "RST", "dark: {dark}"); }
+        frame(cx, &mut |w, window, cx| w.new_of(Family::Writer, window, cx));
+        for _ in 0..4 { frame(cx, &mut |_, _, _| {}); }
+        let back = frame(cx, &mut |w, window, cx| w.switch_tab(0, window, cx));
+        assert!(back.contains('T') && back.contains('R') && back.contains('S'), "{back}");
     }
 
     /// A click on the Ribbon leaves the keyboard with the document.

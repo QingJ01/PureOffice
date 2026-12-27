@@ -1837,3 +1837,126 @@ fn imported_scatter_series_keep_their_own_x_values() {
     let back=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(chart(&back),want);
     let xml=back.pkg.text(&part).unwrap();assert!(xml.contains("Sheet1!$C$2:$C$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>100</c:v>"),"{xml}");
 }
+
+/// 保存 writes a copy of the deck, so the open one never learns what was
+/// written. Whatever was edited and saved before, its file says the same as
+/// that of a deck saved in place.
+#[test]
+fn saving_copies_writes_the_same_decks_as_saving_in_place() {
+    fn shapes(shapes: &[Shape]) -> Vec<String> {
+        shapes.iter().map(|s| format!("{} {} {:?} {:?} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", s.id, s.name, s.kind, (s.x, s.y, s.w, s.h), s.rot, s.geom, s.fill, s.line, s.text, s.ph, s.image, s.chart, s.smart_art, s.table, s.hidden, shapes_of(s))).collect()
+    }
+    fn shapes_of(s: &Shape) -> Vec<String> { shapes(&s.children) }
+    fn says(bytes: &[u8]) -> Vec<String> {
+        let p = Presentation::open(bytes).unwrap();
+        let mut all = vec![format!("{:?}", p.size)];
+        for s in &p.slides {
+            let media: Vec<_> = s.shapes.iter().filter_map(|s| p.media(s.image.as_ref()?)).collect();
+            all.push(format!("{:?} {:?} {:?} {:?} {} {:?} {media:?} {:?}", s.layout, s.bg, s.notes, s.hidden, s.section.is_some(), s.transition, s.comments));
+            all.extend(shapes(&s.shapes));
+        }
+        all
+    }
+    fn edit(p: &mut Presentation, op: usize, r: usize) {
+        let ix = r % p.slides.len();
+        let n = p.slides[ix].shapes.len();
+        match op {
+            0 => { p.add_slide(Some(ix), None); }
+            1 => { p.duplicate_slide(ix); }
+            2 if p.slides.len() > 2 => p.delete_slide(ix),
+            3 => { let to = r / 7 % p.slides.len(); p.move_slide(ix, to); }
+            4 => { let s = &mut p.slides[ix]; s.notes = format!("备注 {r}\n二"); s.notes_dirty = true; }
+            5 => { let s = &mut p.slides[ix]; s.bg = Some(r as u32 & 0xFFFFFF); s.bg_dirty = true; s.dirty = true; }
+            6 => { let s = &mut p.slides[ix]; s.hidden = !s.hidden; s.dirty = true; }
+            7 => {
+                let (part, rid) = p.add_image(ix, format!("picture {r}").into_bytes(), "png");
+                let mut pic = Shape::new(p.next_shape_id(ix), "图片", "rect", (r as i64, 0, 914400, 914400));
+                (pic.kind, pic.image, pic.embed) = (Kind::Picture, Some(part), Some(rid));
+                p.slides[ix].shapes.push(pic);
+                p.slides[ix].dirty = true;
+            }
+            8 => { p.add_chart(ix, sample_chart()).unwrap(); }
+            9 => { p.add_smart_art(ix, SmartArt::sample(Layout::Process)).unwrap(); }
+            10 => {
+                let mut g = Shape::new(p.next_shape_id(ix), "组合", "rect", (1000000, 500000, 3000000, 2000000));
+                g.kind = Kind::Group;
+                g.children = vec![Shape::new(g.id + 1, "a", "rect", (1200000, 700000, 800000, 600000)), Shape::new(g.id + 2, "b", "ellipse", (2200000, 900000, 900000, 700000))];
+                p.slides[ix].shapes.push(g);
+                p.slides[ix].dirty = true;
+            }
+            11 => {
+                let mut t = Shape::new(p.next_shape_id(ix), "表格", "rect", (0, 0, 4000000, 2000000));
+                t.kind = Kind::Table;
+                t.table = vec![vec![text("A", 18.), text("B", 18.)], vec![text("1", 18.), text(&r.to_string(), 18.)]];
+                p.slides[ix].shapes.push(t);
+                p.slides[ix].dirty = true;
+            }
+            12 => p.set_section(ix, (!r.is_multiple_of(3)).then_some("节")),
+            13 => p.set_footer(ix, "ftr", (!r.is_multiple_of(3)).then_some("页脚")),
+            14 if n > 0 => { p.slides[ix].shapes.remove(r / 5 % n); p.slides[ix].dirty = true; }
+            _ if n > 0 => {
+                let s = &mut p.slides[ix].shapes[r / 5 % n];
+                s.set_frame((r as i64 * 100, 200, s.w + 100, s.h));
+                match s.kind {
+                    Kind::Shape => { s.text = Some(text(&format!("文字 {r}"), 20.)); s.fill = Some(r as u32 & 0xFFFF); s.restyled = true; }
+                    Kind::Chart => if let Some(c) = &mut s.chart { c.title = format!("图 {r}"); },
+                    Kind::Table => s.table[0][0] = text(&format!("格 {r}"), 18.),
+                    _ => {}
+                }
+                s.dirty = true;
+                p.slides[ix].dirty = true;
+            }
+            _ => {}
+        }
+    }
+    let rounds = std::env::var("SAVE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    for seed in 0..rounds {
+        let mut state = seed as u64 * 0x9E37_79B9 + 1;
+        let mut next = |n: usize| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (state >> 33) as usize % n };
+        let mut open = Presentation::new();
+        for step in 0..4 { edit(&mut open, 15 * (step % 2), step); }
+        let mut open = Presentation::open(&open.save().unwrap()).unwrap();
+        let mut in_place = open.clone();
+        for step in 0..12 {
+            for _ in 0..1 + next(3) {
+                let (op, r) = (next(22), next(100_000));
+                edit(&mut open, op, r);
+                edit(&mut in_place, op, r);
+            }
+            let (copy, settled) = (open.clone().save().unwrap(), in_place.save().unwrap());
+            let (copy, settled) = (says(&copy), says(&settled));
+            for (a, b) in copy.iter().zip(&settled) { assert_eq!(a, b, "seed {seed}, save {step}"); }
+            assert_eq!(copy.len(), settled.len());
+        }
+    }
+}
+
+/// Copies share what they have in common: a change copies its slide, and
+/// saving only the ones it writes.
+#[test]
+fn copies_share_the_slides_and_parts_that_did_not_change() {
+    let mut p = Presentation::new();
+    for i in 0..7 { p.add_slide(Some(i), None); }
+    p.save().unwrap();
+    let own = |a: &Presentation, b: &Presentation| a.slides.iter().zip(&b.slides).enumerate().filter(|(_, (a, b))| !Shared::same(a, b)).map(|(i, _)| i).collect::<Vec<_>>();
+    let before = p.clone();
+    let (_, text) = (p.slides[3].shapes.len(), p.slides[3].notes.clone());
+    assert!(own(&before, &p).is_empty(), "reading copies nothing");
+    p.slides[3].hidden = true;
+    p.slides[3].dirty = true;
+    p.refresh_fields();
+    assert_eq!(own(&before, &p), [3]);
+    assert!(!before.slides[3].hidden && before.slides[3].notes == text);
+    // What is saved is a copy, and leaves the rest shared as well.
+    let mut written = p.clone();
+    written.save().unwrap();
+    assert_eq!(own(&before, &written), [3]);
+    let parts = |a: &Presentation, b: &Presentation| a.pkg.parts.iter().filter(|(n, x)| b.pkg.parts.iter().any(|(m, y)| n == m && !std::sync::Arc::ptr_eq(x, y))).map(|(n, _)| n.clone()).collect::<Vec<_>>();
+    assert!(parts(&before, &written).contains(&p.slides[3].part));
+    let slides = parts(&before, &written).iter().filter(|n| p.slides.iter().any(|s| s.part == **n)).count();
+    assert_eq!(slides, 1, "{:?}", parts(&before, &written));
+    // A slide that moves is the same slide, whatever number it shows.
+    p.move_slide(0, 6);
+    let kept = p.slides.iter().filter(|s| before.slides.iter().any(|b| Shared::same(s, b))).count();
+    assert!(kept >= 6, "{kept}");
+}

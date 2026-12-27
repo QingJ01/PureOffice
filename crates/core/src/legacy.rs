@@ -4,25 +4,18 @@ use crate::model::*;
 
 /// A table block from rows of cell text (a cell's `\n` separates paragraphs).
 pub fn table_block(rows: Vec<Vec<String>>) -> Block {
-    rich_table_block(rows.into_iter().map(|r|r.into_iter().map(RichText::plain).collect()).collect())
+    cells_table_block(rows.iter().map(|r| r.iter().map(|t| t.split('\n').map(Block::text).collect()).collect()).collect())
 }
 
-pub(crate) fn rich_table_block(rows: Vec<Vec<RichText>>) -> Block {
+/// A table block from the blocks of its cells.
+pub(crate) fn cells_table_block(rows: Vec<Vec<Vec<Block>>>) -> Block {
     let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
     let rows: Vec<Vec<TableCell>> = rows
         .into_iter()
         .map(|r| {
             let mut cells: Vec<TableCell> = r
                 .into_iter()
-                .map(|t| {
-                    let mut c = TableCell::empty();
-                    let mut start=0;
-                    c.blocks=t.text.split('\n').map(|line| {
-                        let part=t.slice(start..start+line.len());start+=line.len()+1;
-                        Block::new(BlockKind::Text,part)
-                    }).collect();
-                    c
-                })
+                .map(|blocks| if blocks.is_empty() { TableCell::empty() } else { TableCell { blocks, ..TableCell::empty() } })
                 .collect();
             cells.resize_with(ncols, TableCell::empty);
             cells

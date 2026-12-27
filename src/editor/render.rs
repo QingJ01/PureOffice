@@ -1012,7 +1012,7 @@ impl R<'_> {
                                         MouseButton::Left,
                                         cx.listener(move |_, _, _, cx| {
                                             cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                            crate::clipboard::write_text(text.clone(), cx);
                                         }),
                                     ),
                             ),
@@ -2268,7 +2268,7 @@ fn code_block_feishu(&self, b: &Block, lang: &str, wrap: bool, cx: &mut Context<
                                         MouseButton::Left,
                                         cx.listener(move |_, _, _, cx| {
                                             cx.stop_propagation();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                            crate::clipboard::write_text(text.clone(), cx);
                                         }),
                                     ),
                             ),

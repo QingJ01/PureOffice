@@ -7,7 +7,7 @@ use super::core::*;
 use super::table_ops::{CellSel, CellSelKind};
 use crate::docxml::{parse, serialize};
 use crate::model::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const SEED_DOC: &str = r#"<title>随机 <b>编辑</b></title>
 <h1>标题一</h1>
@@ -118,7 +118,28 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(48) {
+    match rng.below(52) {
+        48..=50 => {
+            // 复制 / 剪切, then 粘贴 somewhere: as the clipboard has it, a document's XML.
+            if rng.chance(30) { over_tables(c, &us, rng); }
+            let Some(d) = clipboard(c) else { return "copy: nothing".into() };
+            let cut = rng.chance(40);
+            if cut { c.delete_selection(); c.cell_sel = None; }
+            if rng.chance(80) { random_selection(c, rng); }
+            if rng.chance(20) { over_tables(c, &c.units(), rng); }
+            let same = rng.chance(50);
+            let name = format!("{} and paste_doc({:?}, {same}) at {:?}", if cut { "cut" } else { "copy" }, serialize(&d), c.sel);
+            c.paste_doc(d, same);
+            // One that was refused leaves the selection, over the edge of a table or not.
+            assert!(c.sel.is_collapsed() || c.take_track_error().is_some(), "{name}: {:?}", c.sel);
+            if !c.sel.is_collapsed() { c.sel = Selection::caret(c.sel.head); }
+            name
+        }
+        51 => {
+            let s = *rng.pick(PASTES);
+            c.paste_lines(s);
+            format!("paste_lines({s:?})")
+        }
         47 => {
             // 自动更正 right after typing.
             let b = any(rng);
@@ -520,10 +541,31 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
 }
 
+/// A selection from one unit to another, in or out of tables (⌘A, a drag).
+fn over_tables(c: &mut Core, us: &[Unit], rng: &mut Rng) {
+    let (a, b) = if rng.chance(30) { (us[1.min(us.len() - 1)].id, us[us.len() - 1].id) } else { (rng.pick(us).id, rng.pick(us).id) };
+    let (anchor, head) = if rng.chance(40) { (Pos::new(a, 0), Pos::new(b, c.len_of(b))) } else { (Pos::new(a, offset_in(c, a, rng)), Pos::new(b, offset_in(c, b, rng))) };
+    (c.sel, c.block_sel, c.cell_sel) = (Selection { anchor, head }, None, None);
+}
+
+fn clipboard(c: &Core) -> Option<Document> {
+    let mut d = c.copied()?;
+    trim_before_nested(&mut d.blocks, false);
+    let x = serialize(&d);
+    let back = parse(&x).expect("the clipboard's XML parses");
+    assert_eq!(serialize(&back), x, "the clipboard's XML reads back");
+    Some(back)
+}
+
 /// Block mode takes only block commands (the view ignores text ones).
 fn block_mode_step(c: &mut Core, rng: &mut Rng) -> String {
     let ids = c.block_sel_ids();
-    match rng.below(8) {
+    match rng.below(9) {
+        8 => {
+            let Some(d) = clipboard(c) else { return "block mode: copy nothing".into() };
+            c.paste_doc(d, true);
+            format!("block mode: copy and paste after {ids:?}")
+        }
         0 | 1 => {
             c.delete_selected_blocks();
             format!("block mode: delete {ids:?}")
@@ -576,7 +618,7 @@ fn table_step(c: &mut Core, rng: &mut Rng) -> String {
     let kind = *rng.pick(&[CellSelKind::Range, CellSelKind::Rows, CellSelKind::Cols]);
     let s = CellSel { table, anchor: slot(rng), head: slot(rng), kind };
     c.select_cells(s);
-    let what = match rng.below(8) {
+    let what = match rng.below(10) {
         0 => {
             c.table_merge();
             "merge"
@@ -605,6 +647,16 @@ fn table_step(c: &mut Core, rng: &mut Rng) -> String {
         6 => {
             c.table_set_bg(rng.chance(30).then(|| ColorName("light-blue".into())));
             "set_bg"
+        }
+        7 => {
+            c.change_case(crate::editor::case::CaseChange::Toggle);
+            "change_case"
+        }
+        8 => {
+            let on = rng.chance(60);
+            let ids = c.cell_text_blocks();
+            c.apply_marks_to_blocks(&ids, |m| m.bold = on);
+            "bold"
         }
         _ => {
             c.table_set_border(rng.chance(30).then(|| ColorName("blue".into())));
@@ -782,12 +834,14 @@ fn check(c: &Core) -> Result<(), String> {
         }
     }
     let vis: HashSet<BlockId> = c.block_order(true).into_iter().collect();
-    let mut hidden_mismatch = None;
+    let (mut hidden_mismatch, mut unit_mismatch) = (None, None);
     c.doc.for_each_block(|b| {
         if !matches!(b.kind, BlockKind::Column { .. }) && c.is_hidden(b.id) == vis.contains(&b.id) {
             hidden_mismatch.get_or_insert(b.id);
         }
+        if c.is_unit(b.id) != us.iter().any(|u| u.id == b.id) { unit_mismatch.get_or_insert(b.id); }
     });
+    if let Some(id) = unit_mismatch { return Err(format!("is_unit({id:?}) disagrees with units")); }
     if let Some(id) = hidden_mismatch {
         return Err(format!("is_hidden({id:?}) disagrees with block_order"));
     }
@@ -798,21 +852,23 @@ fn check(c: &Core) -> Result<(), String> {
     Ok(())
 }
 
-fn round_trip(c: &Core) -> Result<(), String> {
-    // Known loss: in a table cell, spaces between a block's text and its nested blocks read back as the
-    // indentation older versions wrote there (docs/FORMAT.md).
-    fn trim_before_nested(blocks: &mut [Block], in_cell: bool) {
-        for b in blocks {
-            let keep = b.text.text.trim_end_matches([' ', '\t']).len();
-            if in_cell && !b.children.is_empty() && keep < b.text.len() {
-                b.text.replace(keep..b.text.len(), &RichText::default());
-            }
-            trim_before_nested(&mut b.children, in_cell);
-            if let BlockKind::Table(t) = &mut b.kind {
-                t.rows.iter_mut().flatten().for_each(|cell| trim_before_nested(&mut cell.blocks, true));
-            }
+/// Known loss: in a table cell, spaces between a block's text and its nested blocks read back as the
+/// indentation older versions wrote there (docs/FORMAT.md).
+fn trim_before_nested(blocks: &mut [Block], in_cell: bool) {
+    for b in blocks {
+        let keep = b.text.text.trim_end_matches([' ', '\t']).len();
+        if in_cell && !b.children.is_empty() && keep < b.text.len() {
+            let len = b.text.len();
+            b.text.replace(keep..len, &RichText::default());
+        }
+        trim_before_nested(&mut b.children, in_cell);
+        if let BlockKind::Table(t) = &mut b.kind {
+            t.rows.iter_mut().flatten().for_each(|cell| trim_before_nested(&mut cell.blocks, true));
         }
     }
+}
+
+fn round_trip(c: &Core) -> Result<(), String> {
     let mut doc = c.doc.clone();
     trim_before_nested(&mut doc.blocks, false);
     let x = serialize(&doc);
@@ -837,6 +893,17 @@ fn unfolded(doc: &Document) -> String {
     serialize(&doc)
 }
 
+/// A copy that shares nothing with the document, not even a cell's paragraph.
+fn deep(doc: &Document) -> Document {
+    fn block(b: &Block) -> Block {
+        let mut b = crate::model::BlockData::clone(b);
+        b.children = b.children.iter().map(block).collect();
+        if let BlockKind::Table(t) = &mut b.kind { for c in t.rows.iter_mut().flatten() { c.blocks = c.blocks.iter().map(block).collect(); } }
+        b.into()
+    }
+    Document { blocks: doc.blocks.iter().map(block).collect(), ..doc.clone() }
+}
+
 /// The first differing line of two documents, with a little context.
 fn diff(a: &str, b: &str) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
@@ -851,13 +918,24 @@ fn run(seed: u64, steps: usize) {
     let start = unfolded(&c.doc);
     let start_page_state = c.page_state().clone();
     let mut log: Vec<String> = vec![];
+    // Undo steps share blocks with the document, so nothing may write to one in
+    // place: a whole copy of each is taken when it is new.
+    let mut copies: HashMap<*const Block, (Vec<Block>, Document)> = HashMap::default();
     let fail = |log: &[String], c: &Core, e: String| -> ! {
         let tail = log.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n  ");
         panic!("seed {seed}, step {}: {e}\nlast steps:\n  {tail}\ndocument:\n{}", log.len(), serialize(&c.doc));
     };
     for i in 0..steps {
-        let (before, before_page_state, generation) = (c.doc.clone(), c.page_state().clone(), c.generation);
+        let (before, before_page_state, generation) = (deep(&c.doc), c.page_state().clone(), c.generation);
+        let undo_steps = c.history().0.len();
+        let (shared, selected) = (c.doc.blocks.clone(), c.selected_blocks().len());
         log.push(step(&mut c, &mut rng));
+        // Undo brings back the selection `over_tables` made.
+        if log[i].ends_with("undo") || log[i].ends_with("redo") {
+            let us = c.units();
+            let scope = |id| us.iter().find(|u| u.id == id).map(|u| u.scope);
+            if c.block_sel.is_none() && c.cell_sel.is_none() && scope(c.sel.anchor.block) != scope(c.sel.head.block) { c.sel = Selection::caret(c.sel.head); }
+        }
         // The editor caches per-frame work against `generation`.
         if c.generation == generation && (c.doc != before || c.page_state() != &before_page_state) {
             fail(&log, &c, "the document or page state changed without bumping `generation`".into());
@@ -870,6 +948,24 @@ fn run(seed: u64, steps: usize) {
         if let Err(e) = check(&c) {
             fail(&log, &c, e);
         }
+        // A command writes to the blocks it is about: one written to is no longer shared, and
+        // is laid out again. (A style goes through its paragraphs, `turn_into` through its own; undo
+        // brings back what those wrote.)
+        let old: HashMap<BlockId, &Block> = shared.iter().map(|b| (b.id, b)).collect();
+        let needless = c.doc.blocks.iter().filter(|b| old.get(&b.id).is_some_and(|o| !o.same(b) && o == b)).count();
+        if needless > selected + 3 && !["define_style", "delete_style", "turn_into", "undo", "redo"].iter().any(|op| log[i].starts_with(op)) { fail(&log, &c, format!("{needless} blocks were written to and stayed as they were")); }
+        let (undo, redo) = c.history();
+        // (Autocorrection has its own step, after the typing; so has a paste, after the cut.)
+        if undo.len() == undo_steps + 1 && redo.is_empty() && log[i] != "autocorrect" && !log[i].starts_with("cut") && undo[undo_steps] != &before {
+            fail(&log, &c, format!("the undo step is not the document before the edit, {}", diff(&serialize(&before), &serialize(undo[undo_steps]))));
+        }
+        let steps = undo.len() + redo.len();
+        copies = undo.into_iter().chain(redo).enumerate().map(|(k, doc)| {
+            let known = copies.remove(&doc.blocks.as_ptr()).filter(|(own, _)| own.len() == doc.blocks.len() && own.iter().zip(&doc.blocks).all(|(a, b)| a.same(b)));
+            let (own, copy) = known.unwrap_or_else(|| (doc.blocks.clone(), deep(doc)));
+            if (i % 25 == 0 || k + 5 > steps) && copy.blocks != doc.blocks { fail(&log, &c, format!("an undo step changed, {}", diff(&serialize(&copy), &serialize(doc)))); }
+            (doc.blocks.as_ptr(), (own, copy))
+        }).collect();
         if i % 25 == 0
             && let Err(e) = round_trip(&c)
         {
@@ -878,6 +974,10 @@ fn run(seed: u64, steps: usize) {
     }
     if let Err(e) = round_trip(&c) {
         fail(&log, &c, e);
+    }
+    // Whatever it is, the docx of it opens.
+    if let Err(e) = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()) {
+        fail(&log, &c, format!("the docx can't be opened: {e}"));
     }
     // Every change is undoable (steps < UNDO_STEPS), and redo replays it.
     while c.redo() {}
@@ -903,4 +1003,130 @@ fn random_edits_keep_the_model_valid() {
     for seed in seeds {
         run(seed, steps);
     }
+}
+
+/// `xml` without the numbers its lists begin with.
+fn uncounted(xml: &str) -> String {
+    let mut parts = xml.split(" seq=\"");
+    parts.next().unwrap_or_default().to_string() + &parts.map(|s| s.split_once('"').map_or(s, |(_, rest)| rest)).collect::<String>()
+}
+
+/// The text that is there once all is accepted.
+fn kept(blocks: &[Block]) -> String {
+    let gone = |t: Option<&Tracked>| t.is_some_and(|t| t.kind == TrackKind::Del);
+    blocks.iter().map(|b| {
+        let mut s: String = b.text.spans().filter(|(_, m)| !gone(m.tracked.as_ref())).map(|(r, _)| &b.text.text[r]).collect();
+        if let BlockKind::Table(t) = &b.kind {
+            let col = |c: usize| t.column_revisions.get(c).and_then(Option::as_ref).is_some_and(|r| r.deleted);
+            for (row, _) in t.rows.iter().zip(&t.row_revisions).filter(|(_, mark)| !gone(mark.as_ref())) { s.extend(row.iter().enumerate().filter(|(c, _)| !col(*c)).map(|(_, cell)| kept(&cell.blocks))); }
+        }
+        s + &kept(&b.children)
+    }).collect()
+}
+
+/// With 修订 on all the time: what is typed, pasted, divided and joined is saved to docx whatever it is,
+/// and rejected, all at once or one by one, here or in the file opened again, leaves the document it began with.
+fn tracked_run(seed: u64, steps: usize) {
+    // (No pasted list gets as far as 40: an item that is one more than another goes on from that.)
+    const START: &str = "<title>t</title><p>one two</p><p align=\"center\">three <b>four</b></p><h1>head</h1><ol><li seq=\"40\">first</li><li seq=\"auto\">second<ul><li>inner</li><li>last</li></ul></li><li seq=\"auto\">third</li></ol>\
+<checkbox done=\"true\">done</checkbox><blockquote><p>quoted</p><p>more</p></blockquote><hr/><callout emoji=\"💡\"><p>called</p><ul><li>out</li></ul></callout><p></p>\
+<table><tr><td><p>a</p><p>b</p></td><td><ul><li>c</li></ul></td></tr><tr><td><table><tr><td><p>in</p></td><td><p>ner</p></td></tr></table><p>d</p></td><td><p>e</p></td></tr></table>\
+<page-break/><grid><column width-ratio=\"0.5\"><p>left</p></column><column width-ratio=\"0.5\"><p>right</p></column></grid><p>end</p>";
+    const BLOCKS: &[&str] = &["<p>X</p><p>Y</p>", "<h2>X</h2><p>Y</p>", "<p>X</p><ul><li>Y<ul><li>Z</li></ul></li></ul>", "<ol><li seq=\"1\">X</li><li seq=\"auto\">Y</li></ol>", "<hr/>", "<p>X</p><blockquote><p>Y</p></blockquote>",
+        "<table><tr><td><p>X</p></td><td><p>Y</p></td></tr></table><p>Z</p>", "<p>X</p><table><tr><td colspan=\"2\"><p>X</p></td></tr><tr><td><p>Y</p></td><td><p>Z</p></td></tr></table>", "<p><b>X</b></p>", "<checkbox done=\"false\">X</checkbox><p></p>"];
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut c = Core::new(Document { tracking: TrackSettings { enabled: true, author: "Fuzz Author".into() }, ..parse(START).unwrap() });
+    let body = |doc: &Document| serialize(&Document { blocks: doc.blocks.clone(), ..Default::default() });
+    let start = body(&c.doc);
+    let mut log: Vec<String> = vec![];
+    let fail = |log: &[String], c: &Core, e: String| -> ! { panic!("seed {seed}, step {}: {e}\nsteps:\n  {}\ndocument:\n{}", log.len(), log.iter().rev().take(14).rev().cloned().collect::<Vec<_>>().join("\n  "), body(&c.doc)) };
+    let reopened = |log: &[String], c: &Core| {
+        let bytes = crate::docx::export(&c.doc, &Default::default()).bytes;
+        let opened = crate::docx::import(&bytes, &crate::docx::ImportOptions { columns: true, ..Default::default() }).unwrap_or_else(|e| fail(log, c, e.to_string()));
+        Core::new(opened.doc)
+    };
+    let saved_start = body(&reopened(&log, &c).doc);
+    for i in 0..steps {
+        let us: Vec<_> = c.units().into_iter().filter(|u| u.text && u.id != TITLE).collect();
+        if rng.chance(60) {
+            let id = rng.pick(&us).id;
+            let (a, b) = (offset_in(&c, id, &mut rng), offset_in(&c, id, &mut rng));
+            c.sel = Selection { anchor: Pos::new(id, if rng.chance(75) { b } else { a }), head: Pos::new(id, b) };
+        }
+        // Over what is between it and another one, a line or a page break too.
+        if rng.chance(20) {
+            let all = c.units();
+            let scope = all.iter().find(|u| u.id == c.sel.head.block).and_then(|u| u.scope);
+            let all: Vec<_> = all.into_iter().filter(|u| u.id != TITLE && u.scope == scope).collect();
+            let i = all.iter().position(|u| u.id == c.sel.head.block).unwrap_or(0);
+            let to = all[if rng.chance(80) { (i + rng.below(5)).saturating_sub(2).min(all.len() - 1) } else { rng.below(all.len()) }];
+            c.sel.anchor = Pos::new(to.id, if to.text { offset_in(&c, to.id, &mut rng) } else { 0 });
+            c.fix_selection();
+        }
+        let at = c.sel;
+        log.push(match rng.below(14) {
+            0..=2 => { let t = *rng.pick(&["k", "word", "字"]); c.insert_text(t); format!("type {t}") }
+            3 | 4 => { c.enter(); "enter".into() }
+            5 | 6 => { for _ in 0..1 + rng.below(3) { c.backspace(); } "backspace".into() }
+            7 => { c.delete_forward(); "delete".into() }
+            8 | 9 => { let x = *rng.pick(BLOCKS); c.paste_doc(parse(&format!("<title></title>{x}")).unwrap(), rng.chance(30)); format!("paste {x}") }
+            10 => { let s = *rng.pick(PASTES); c.paste_lines(s); format!("paste lines {s:?}") }
+            12 => {
+                let mut all = vec![];
+                c.doc.for_each_block(|b| all.push(b.id));
+                let id = *rng.pick(&all);
+                c.select_block(id); c.delete_selected_blocks(); c.clear_block_sel();
+                format!("delete block {id:?}")
+            }
+            13 => {
+                let Some((table, r, col)) = c.cell_of(c.sel.head.block) else { log.push("no cell".into()); continue };
+                let t = c.table(table).unwrap();
+                let (head, kind) = ((rng.below(t.rows.len()), rng.below(t.ncols())), *rng.pick(&[CellSelKind::Range, CellSelKind::Range, CellSelKind::Rows, CellSelKind::Cols]));
+                c.select_cells(CellSel { table, anchor: (r, col), head, kind });
+                if kind == CellSelKind::Range { c.table_clear_cells(); } else { c.table_delete_selected(); }
+                c.cell_sel = None;
+                format!("{kind:?} from {:?} to {head:?} of {table:?}", (r, col))
+            }
+            // (An item in a paragraph that is none is beside it in a docx.)
+            _ => if rng.chance(50) || !c.sibling_before(c.sel.head.block).is_some_and(|b| b.kind.is_list()) { c.undo(); "undo".into() } else { c.indent(); "indent".into() },
+        } + &format!(" at {at:?}: {:?}", c.take_track_error()));
+        c.reveal_caret();
+        if std::env::var("FDL_FUZZ_TRACE").is_ok() { eprintln!("{}\n{}", log[i], body(&c.doc)); }
+        if let Err(e) = check(&c).and_then(|_| round_trip(&c)) { fail(&log, &c, e); }
+        if i % 10 == 9 || i + 1 == steps {
+            let saved = reopened(&log, &c);
+            for (mut c, want, what) in [(Core::new(c.doc.clone()), &start, "here"), (Core::new(saved.doc.clone()), &saved_start, "in the file")] {
+                let mut one = Core::new(c.doc.clone());
+                let pending = body(&c.doc);
+                c.review_all(false);
+                // (A list whose first item is something else for a while can have other numbers after that.)
+                // (Nor are the widths of a table the same, which a file has as they are while a column in it waits.)
+                let columns = pending.contains("column-revisions");
+                let plain = |xml: &str| uncounted(xml).lines().filter(|l| !columns || !l.contains("<colgroup>")).collect::<Vec<_>>().join("\n");
+                let (want, got) = (plain(want), plain(&body(&c.doc)));
+                if got != want { fail(&log, &c, format!("rejected {what}: {}\npending:\n{pending}", diff(&want, &got))); }
+                let mut last = None;
+                for _ in 0..400 {
+                    let Some(t) = one.next_review(one.sel.head, last.as_ref(), rng.chance(70)) else { break };
+                    if !one.review_target(&t, false) && one.take_track_error() != Some(TrackEditError::ReviewLater) { fail(&log, &one, format!("{t:?} can't be rejected {what}")); }
+                    if std::env::var("FDL_FUZZ_TRACE").is_ok() { eprintln!("rejected {what} {t:?}:\n{}", body(&one.doc)); }
+                    last = Some(t);
+                }
+                let got = plain(&body(&one.doc));
+                if got != want { fail(&log, &one, format!("rejected one by one {what}: {}\npending:\n{pending}", diff(&want, &got))); }
+            }
+            let mut all = Core::new(c.doc.clone());
+            all.review_all(true);
+            let (want, got) = (kept(&c.doc.blocks), kept(&all.doc.blocks));
+            if got != want { fail(&log, &all, format!("accepted: {got:?} is not {want:?}\npending:\n{}", body(&c.doc))); }
+            if all.has_tracked() || body(&all.doc).contains("Fuzz Author") { fail(&log, &all, "something is left once all is accepted".into()); }
+        }
+    }
+}
+
+#[test]
+fn random_tracked_edits_can_be_taken_back() {
+    let env = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<u64>().ok());
+    let seeds = match env("FDL_FUZZ_SEED") { Some(k) => k..k + 1, None => 0..env("FDL_FUZZ_SEEDS").unwrap_or(40) };
+    for seed in seeds { tracked_run(seed, 40); }
 }

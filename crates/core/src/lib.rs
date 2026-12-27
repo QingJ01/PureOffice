@@ -5,6 +5,7 @@
 pub mod doc;
 pub(crate) mod column_revision;
 mod doc_comments;
+pub mod changes;
 pub mod compatibility;
 pub mod doc_write;
 pub mod docx;
@@ -28,6 +29,7 @@ pub mod rtf;
 pub mod store;
 pub mod table_style;
 pub mod mail_merge;
+pub mod clip;
 pub mod compare;
 pub mod index;
 pub mod toc;

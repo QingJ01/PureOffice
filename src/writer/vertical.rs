@@ -3,9 +3,10 @@
 //! canvas and the PDF share `place`.
 
 use super::layout::{self, RunStyle};
-use super::render::{build_line, letter_gap, ring, slice_rich, spec_for};
+use super::render::{LineHit, build_line, letter_gap, ring, slice_rich, spec_for};
 use super::WriterView;
-use crate::model::{Block, BlockId, Inline, RichText, TableCell};
+use crate::model::{Block, BlockId, Inline, InlineKind, RichText, TableCell};
+use crate::theme::Theme;
 use gpui::{prelude::FluentBuilder, *};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
@@ -43,50 +44,122 @@ impl Glyph {
 /// has a square of its own font size, a column the width of its largest one;
 /// 上标 / 下标 move to the right / left.
 pub fn place(paras: &[Para], w: f32, h: f32) -> (Vec<Glyph>, f32) {
-    // Each column's width while it is empty, and its characters.
-    let mut cols: Vec<(f32, Vec<Glyph>)> = vec![];
+    let (cols, wide) = columns(paras, w, h);
+    (cols.into_iter().flat_map(|c| c.glyphs).collect(), wide)
+}
+
+/// A column: its paragraph, the byte there it begins at, its left edge and width.
+struct Column { para: usize, at: usize, x: f32, w: f32, glyphs: Vec<Glyph> }
+
+fn columns(paras: &[Para], w: f32, h: f32) -> (Vec<Column>, f32) {
+    // An empty one is as wide as its paragraph's text would make it.
+    let mut cols: Vec<Column> = vec![];
     for (para, (text, style)) in paras.iter().enumerate() {
         let blank = style.size * LINE;
         let mut y = 0.;
-        cols.push((blank, vec![]));
+        let col = |at| Column { para, at, x: 0., w: blank, glyphs: vec![] };
+        cols.push(col(0));
         for (run, m) in text.spans() {
             let size = m.size.map_or(style.size, |pt| pt * crate::page::PX_PER_PT);
             let step = size * LINE;
             for (i, g) in text.text[run.clone()].grapheme_indices(true) {
                 let line_end = g.contains('\n');
-                if line_end || y > 0. && y + step > h + 0.05 { cols.push((blank, vec![])); y = 0.; }
-                if line_end { continue }
                 let at = run.start + i;
-                if let Some(col) = cols.last_mut() { col.1.push(Glyph { para, range: at..at + g.len(), x: -layout::vert_offset(m.vert, size), y, step }); }
+                if line_end || y > 0. && y + step > h + 0.05 { cols.push(col(if line_end { at + g.len() } else { at })); y = 0.; }
+                if line_end { continue }
+                if let Some(col) = cols.last_mut() { col.glyphs.push(Glyph { para, range: at..at + g.len(), x: -layout::vert_offset(m.vert, size), y, step }); }
                 y += (step + letter_gap(m)).max(1.);
             }
         }
     }
-    let (mut out, mut right) = (vec![], w);
-    for (blank, mut col) in cols {
-        let wide = col.iter().map(|g| g.step).reduce(f32::max).unwrap_or(blank);
-        for g in &mut col { g.x += right - (wide + g.step) / 2.; }
-        right -= wide;
-        out.append(&mut col);
+    let mut right = w;
+    for col in &mut cols {
+        col.w = col.glyphs.iter().map(|g| g.step).reduce(f32::max).unwrap_or(col.w);
+        for g in &mut col.glyphs { g.x += right - (col.w + g.step) / 2.; }
+        right -= col.w;
+        col.x = right;
     }
-    (out, w - right)
+    (cols, w - right)
 }
 
 fn para(text: &RichText, id: BlockId, notes: &FxHashMap<BlockId, u32>, style: RunStyle) -> Para {
-    let text = super::notes::display_text(text, notes.get(&id).copied().unwrap_or(1));
-    let mut out = RichText::default();
-    for (r, m) in text.spans() {
-        match m.inline.as_ref().and_then(Inline::equation) {
-            Some(src) => { let mut m = m.clone(); m.inline = None; for _ in text.text[r].chars() { out.push(src, m.clone()); } }
-            None => out.push(&text.text[r].replace('\u{fffc}', ""), m.clone()),
-        }
-    }
-    (out, style)
+    (shown(text, notes.get(&id).copied().unwrap_or(1)).0, style)
 }
 
-/// A cell's paragraphs; 表格样式 makes a header bold and gives its ink.
+/// The text as it shows, and the byte of `text` that each of its bytes is from.
+fn shown(text: &RichText, first_note: u32) -> (RichText, Vec<usize>) {
+    let (mut out, mut from, mut note) = (RichText::default(), vec![], first_note);
+    for (r, m) in text.spans() {
+        for (i, c) in text.text[r.clone()].char_indices().map(|(i, c)| (r.start + i, c)) {
+            let was = out.len();
+            if c != '\u{fffc}' { out.push(c.encode_utf8(&mut [0; 4]), m.clone()); }
+            else if let Some(src) = m.inline.as_ref().and_then(Inline::equation) { let mut m = m.clone(); m.inline = None; out.push(src, m); }
+            else {
+                let one = super::notes::display_text(&text.slice(i..i + c.len_utf8()), note);
+                if let Some(InlineKind::Note(n)) = m.inline.as_ref().map(|i| &i.kind) { note += u32::from(!n.end); for (r, m) in one.spans() { out.push(&one.text[r], m.clone()); } }
+            }
+            from.extend((0..out.len() - was).map(|k| if c == '\u{fffc}' { i } else { i + k }));
+        }
+    }
+    from.push(text.len());
+    (out, from)
+}
+
+/// A cell's paragraphs, lists with their markers; 表格样式 makes a header bold and gives its ink.
 pub fn cell_paras(cell: &TableCell, notes: &FxHashMap<BlockId, u32>, bold: bool, ink: Option<u32>) -> Vec<Para> {
-    cell.blocks.iter().map(|b| { let s = layout::run_style(&b.kind, 0); para(&b.text, b.id, notes, RunStyle { bold: s.bold || bold, ink, ..s }) }).collect()
+    layout::cell_paras(cell).into_iter().map(|p| {
+        let mut text = RichText::plain(p.marker.unwrap_or_default());
+        let (rest, style) = para(&p.block.text, p.block.id, notes, RunStyle { bold: p.style.bold || bold, ink, ..p.style });
+        text.append(&rest);
+        (text, style)
+    }).collect()
+}
+
+/// A cell's text in columns, with the caret and the selection, and where a click goes.
+pub fn cell_element(view: &WriterView, cell: &TableCell, (bold, ink): (bool, Option<u32>), (w, h): (f32, f32), zoom: f32, again: bool) -> AnyElement {
+    let paras = cell_paras(cell, &view.pages.note_nos, bold, ink);
+    let sources: Vec<(BlockId, usize, Vec<usize>)> = layout::cell_paras(cell).into_iter().map(|p| {
+        let first = view.pages.note_nos.get(&p.block.id).copied().unwrap_or(1);
+        (p.block.id, p.marker.map_or(0, |m| m.len()), shown(&p.block.text, first).1)
+    }).collect();
+    let (hits, head) = (view.line_hits.clone(), view.core.sel.head);
+    let mut cols: Vec<(LineHit, Option<(usize, usize)>)> = vec![];
+    for col in columns(&paras, w - 2., h - 4.).0 {
+        let Some((id, marker, from)) = sources.get(col.para) else { continue };
+        let source = |at: usize| from.get(at.saturating_sub(*marker)).copied().unwrap_or(0);
+        // Before each character, and after the last one; a list's marker is before the text.
+        let mut stops: Vec<(usize, f32)> = vec![];
+        for g in col.glyphs.iter().filter(|g| g.range.start >= *marker) {
+            let at = source(g.range.start);
+            if stops.last().is_none_or(|s| s.0 != at) { stops.push((at, g.y)); }
+        }
+        let end = col.glyphs.last().map_or((source(col.at), 0.), |g| (source(g.range.end), g.y + g.step));
+        if stops.last().is_none_or(|s| s.0 != end.0) { stops.push(end); }
+        let (start, end) = (stops[0].0, end.0);
+        let bounds = Bounds::new(point(px(col.x * zoom), px(0.)), size(px(col.w * zoom), px(h * zoom)));
+        let hit = LineHit::new(*id, (start, end), bounds, true, stops.into_iter().map(|(at, y)| (at - start, px(y * zoom))).collect());
+        cols.push((hit, view.selection_in(*id, &layout::Line { start, end, h: 0. })));
+    }
+    let caret = cols.iter().position(|(c, _)| !again && view.caret_on((c.block, c.start, c.end)));
+    let marks = canvas(
+        move |bounds, _, _| {
+            for (c, _) in &mut cols { c.bounds.origin += bounds.origin; }
+            if !again { hits.borrow_mut().extend(cols.iter().map(|c| c.0.clone())); }
+            cols
+        },
+        move |_, cols, window, _| {
+            for (c, sel) in &cols {
+                let Some((a, b)) = sel.filter(|_| !again) else { continue };
+                let (a, b) = (c.caret(c.start + a), c.caret(c.start + b));
+                window.paint_quad(fill(Bounds::from_corners(a.origin, b.bottom_right()), Theme::selection()));
+            }
+            if let Some(c) = caret.and_then(|i| cols.get(i)) {
+                let at = c.0.caret(head.offset);
+                window.paint_quad(fill(Bounds::new(at.origin, size(at.size.width, px(1.5))), Theme::caret()).corner_radii(px(1.)));
+            }
+        },
+    );
+    div().relative().w(px(w * zoom)).h(px(h * zoom)).child(marks.absolute().inset_0()).child(element(&paras, w, h, zoom)).into_any_element()
 }
 
 /// A text box's text.
@@ -130,11 +203,10 @@ impl WriterView {
     /// 竖排文字 for the selected cells (or the caret's cell).
     pub fn toggle_cell_vertical(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
-        if self.core.cell_sel.is_none() && let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) {
-            self.core.select_cells(crate::editor::table_ops::CellSel { table, anchor: (r, c), head: (r, c), kind: crate::editor::table_ops::CellSelKind::Range });
-        }
+        self.table_seed_sel();
         let on = !self.cell_vertical();
         if self.core.table_set_vertical(on) { self.changed(cx); }
+        self.drop_lone_cell();
     }
 
     pub fn cell_vertical(&self) -> bool {
@@ -205,7 +277,7 @@ mod tests {
         assert_eq!(at(&[para(&[("疏疏", wide), ("上", up)], 10.)], 100., 99.), [("疏", 88., 0., 12.), ("疏", 88., 16., 12.), ("上", 91.2, 32., 12.)].map(own));
         // A cell is as tall as its characters, or as its columns need to fit.
         let mut cell = crate::model::TableCell::empty();
-        cell.blocks = vec![Block { text: para(&[("一二三", big.clone())], 0.).0, ..Block::text("") }];
+        cell.blocks = vec![Block::new(crate::model::BlockKind::Text, para(&[("一二三", big.clone())], 0.).0)];
         assert_eq!(cell_height(&cell, 100., 20.).round(), 80.);
         cell.blocks[0].text = para(&[("字".repeat(40).as_str(), big)], 0.).0;
         let h = cell_height(&cell, 50., 20.);

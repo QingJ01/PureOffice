@@ -25,6 +25,8 @@ pub(super) struct ViewExt {
     pub laid: (Vec<(i32, f32, f32)>, Vec<(i32, f32, f32)>),
     /// 拼写检查: the dialog, the right-click menu and the squiggled cells.
     pub spell: super::spell_ui::SpellUi,
+    /// 查找 and the numbers in the status bar.
+    pub scans: super::scans::Scans,
 }
 
 /// The dialogs of the later features.

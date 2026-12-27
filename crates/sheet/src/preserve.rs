@@ -51,14 +51,13 @@ fn main_type(kind: FileKind) -> &'static str {
 }
 
 /// A fresh IronCalc package with the main part typed for `kind`.
-pub fn retype(fresh: &[u8], kind: FileKind) -> Package {
-    let mut out = Package::read(fresh).unwrap_or_default();
+pub fn retype(mut out: Package, kind: FileKind) -> Package {
     let main = out.main_part().unwrap_or_else(|| "xl/workbook.xml".into());
     out.content_types.overrides.insert(main, main_type(kind).into());
     out
 }
 
-pub fn merge(orig: &Package, fresh: &[u8], kind: FileKind) -> Package {
+pub fn merge(orig: &Package, fresh: Package, kind: FileKind) -> Package {
     let mut out = retype(fresh, kind);
     let o_main = orig.main_part().unwrap_or_else(|| "xl/workbook.xml".into());
     let n_main = out.main_part().unwrap_or_else(|| "xl/workbook.xml".into());
@@ -117,6 +116,8 @@ pub fn merge(orig: &Package, fresh: &[u8], kind: FileKind) -> Package {
         let Some(n_part) = n_sheets.get(&name) else { continue };
         let map = merge_rels(orig, &o_part, &mut out, n_part, &skip_kind);
         if let (Some(ox), Some(nx)) = (orig.text(&o_part), out.text(n_part)) {
+            // Its own cells are never kept
+            let ox = crate::cells::without(&ox).unwrap_or(ox);
             let merged = splice(&ox, &nx, SHEET_ORDER, SHEET_KEEP, &map);
             out.put(n_part, merged, None);
         }
@@ -643,6 +644,9 @@ pub(crate) fn outline(xml: &str) -> Option<((usize, usize), Vec<Child>, usize)> 
     }
 }
 
+/// Where the root's children called `name` start.
+pub(crate) fn child_starts(xml: &str, name: &str) -> Vec<usize> { outline(xml).map(|o| o.1.iter().filter(|c| c.name == name).map(|c| c.start).collect()).unwrap_or_default() }
+
 /// Copy `keep` children of `orig` missing from `fresh` into it at their
 /// schema position, renumbering relationship ids, and carry over the
 /// original root's namespace declarations the fresh root lacks.
@@ -1000,7 +1004,7 @@ mod tests {
     fn rich() -> Vec<u8> {
         let mut w = Workbook::new("r");
         w.model.set_user_input(0, 1, 1, "42").unwrap();
-        let mut p = retype(&w.save(FileKind::Xlsx).unwrap(), FileKind::Xlsm);
+        let mut p = retype(Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap(), FileKind::Xlsm);
         let main = p.main_part().unwrap();
         let sheet = sheet_parts(&p, &main)[0].1.clone();
         let xml = p.text(&sheet).unwrap();
@@ -1088,7 +1092,7 @@ mod tests {
             "<workbookPr defaultThemeVersion=\"999\"/>",
         ));
         generated.put(&main,generated_xml,None);
-        let merged=merge(&original,&generated.write(),FileKind::Xlsx);
+        let merged=merge(&original,Package::read(&generated.write()).unwrap(),FileKind::Xlsx);
         let workbook=merged.text(&main).unwrap();
         for attribute in ["date1904=\"1\"","codeName=\"DateBook\"","filterPrivacy=\"1\"","defaultThemeVersion=\"999\""] {
             assert!(workbook.contains(attribute),"{attribute} missing from {workbook}");
@@ -1121,7 +1125,7 @@ mod tests {
         ));
         original.put(&main,original_xml,None);
 
-        let merged=merge(&original,&fresh,FileKind::Xlsx);
+        let merged=merge(&original,Package::read(&fresh).unwrap(),FileKind::Xlsx);
         let workbook=merged.text(&main).unwrap();
         for attribute in ["date1904=\"1\"","codeName=\"NativeDateBook\"","filterPrivacy=\"1\""] {
             assert!(workbook.contains(attribute),"{attribute} missing from {workbook}");

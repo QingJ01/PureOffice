@@ -1,6 +1,5 @@
-use statrs::distribution::{Binomial, Discrete, DiscreteCDF};
-
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -61,18 +60,8 @@ impl<'a> Model<'a> {
         let n = trials as u64;
         let k = number_s as u64;
 
-        let dist = match Binomial::new(p, n) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for binomial distribution".to_string(),
-                )
-            }
-        };
-
-        let prob = if cumulative { dist.cdf(k) } else { dist.pmf(k) };
+        // pureoffice: statrs is wrong for a large number of trials
+        let prob = tails::binomial(Part::of(cumulative), k, n, p);
 
         if prob.is_nan() || prob.is_infinite() {
             return CalcResult::new_error(
@@ -149,24 +138,8 @@ impl<'a> Model<'a> {
         let lower = number_s as u64;
         let upper = number_s2 as u64;
 
-        let dist = match Binomial::new(p, n) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for binomial distribution".to_string(),
-                )
-            }
-        };
-
-        let prob = if lower == 0 {
-            dist.cdf(upper)
-        } else {
-            let cdf_upper = dist.cdf(upper);
-            let cdf_below_lower = dist.cdf(lower - 1);
-            cdf_upper - cdf_below_lower
-        };
+        // pureoffice: statrs is wrong for a large number of trials
+        let prob = tails::binomial_range(lower, upper, n, p);
 
         if prob.is_nan() || prob.is_infinite() {
             return CalcResult::new_error(
@@ -219,23 +192,12 @@ impl<'a> Model<'a> {
 
         let n = trials as u64;
 
-        let dist = match Binomial::new(p, n) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for binomial distribution".to_string(),
-                )
-            }
-        };
-
         // Smallest k with CDF(k) >= alpha. statrs' generic `inverse_cdf` can panic
         // (an unwrap inside its bisection), e.g. for BINOM.INV(1, 0.001, 0.1).
         let (mut lo, mut hi) = (0u64, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if statrs::distribution::DiscreteCDF::cdf(&dist, mid) >= alpha {
+            if tails::binomial(Part::Lower, mid, n, p) >= alpha {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -250,8 +212,6 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
-        use statrs::distribution::{Discrete, DiscreteCDF, NegativeBinomial};
-
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -290,23 +250,10 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match NegativeBinomial::new(number_s, probability_s) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameter for NEGBINOM.DIST".to_string(),
-                }
-            }
-        };
-
+        // pureoffice: statrs is wrong for a large number_f or number_s
         let f_u = number_f as u64;
-        let result = if cumulative {
-            dist.cdf(f_u)
-        } else {
-            dist.pmf(f_u)
-        };
+        let part = Part::of(cumulative);
+        let result = tails::negative_binomial(part, f_u, number_s, probability_s);
 
         if !result.is_finite() {
             return CalcResult::Error {

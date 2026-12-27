@@ -149,6 +149,8 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         images: vec![],
         nums: vec![],
         next_num: 100,
+        within: 0,
+        quote: false,
         parts: vec![],
         missing: 0,
         warnings: vec![],
@@ -188,7 +190,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     let comments = (!doc.comments.is_empty()).then(|| w.comments_xml(doc));
     // The package: content types as the writer lists them, then the parts.
     let mut z = pureoffice_opc::Package { content_types: pureoffice_opc::ContentTypes::parse(&w.content_types()).unwrap_or_default(), parts: vec![] };
-    let put = |z: &mut pureoffice_opc::Package, name: &str, data: &[u8]| z.parts.push((name.to_string(), data.to_vec()));
+    let put = |z: &mut pureoffice_opc::Package, name: &str, data: &[u8]| z.parts.push((name.to_string(), std::sync::Arc::new(data.to_vec())));
     put(&mut z, "_rels/.rels", ROOT_RELS.as_bytes());
     put(&mut z, "docProps/core.xml", w.core_props(doc).as_bytes());
     put(&mut z, "docProps/app.xml", APP_PROPS.as_bytes());
@@ -232,8 +234,10 @@ struct Media {
 struct Num {
     id: u32,
     abstract_id: u32,
-    /// `w:start` when the model gave an explicit sequence (ordered list).
-    start: Option<u32>,
+    /// The number its first item shows.
+    start: u32,
+    /// The `w:ilvl` its items are at.
+    level: usize,
 }
 
 struct DocxWriter<'a> {
@@ -262,6 +266,10 @@ struct DocxWriter<'a> {
     parts: Vec<(String, &'static str, String)>,
     nums: Vec<Num>,
     next_num: u32,
+    /// How many containers (quote, callout, columns, table) are around what is being written,
+    /// and whether the innermost is a quote.
+    within: u32,
+    quote: bool,
     missing: usize,
     warnings: Vec<String>,
     heading_orders: rustc_hash::FxHashMap<BlockId, String>,
@@ -441,7 +449,7 @@ impl DocxWriter<'_> {
                 sniff(&path, &bytes).map(|(ext, mime, px)| (ext, mime, px, bytes))
             })
         } else {
-            crate::store::export_path_in(root, src)
+            crate::store::own_file(root, src)
                 .and_then(|path| crate::store::read_bounded(&path, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (path, bytes)))
                 .and_then(|(path, bytes)| sniff(&path, &bytes).map(|(ext, mime, px)| (ext, mime, px, bytes)))
         }
@@ -647,9 +655,6 @@ impl DocxWriter<'_> {
             for (side, on) in ["top", "left", "bottom", "right"].iter().zip(bd.sides) { if on { p.push_str(&bd.line.ooxml(side)); } }
             p.push_str("</w:pBdr>");
         }
-        if let Some(mark) = &b.paragraph_mark {
-            write!(p, "<w:rPr><w:{}{}/></w:rPr>", if mark.kind == crate::model::TrackKind::Ins { "ins" } else { "del" }, revision_attrs(mark)).unwrap();
-        }
         if let Some(bg) = b.bg.as_ref().and_then(|c| crate::palette::bg_swatch(&c.0)) {
             write!(p, "<w:shd w:val=\"clear\" w:fill=\"{}\"/>", hex6(bg)).unwrap();
         }
@@ -698,6 +703,7 @@ impl DocxWriter<'_> {
             p.push_str("/>");
         }
         if let Some(l) = outline { write!(p, "<w:outlineLvl w:val=\"{l}\"/>").unwrap(); }
+        if let Some(mark) = &b.paragraph_mark { p.push_str(&paragraph_mark(mark)); }
         if let Some(change) = &b.paragraph_format_revision {
             let m = &change.metadata;
             write!(p, "<w:pPrChange w:id=\"{}\" w:author=\"{}\" w:date=\"{}\">", xml_attr(&m.id), xml_attr(&m.author), xml_attr(&iso_date(&m.date).unwrap_or_else(|| m.date.clone()))).unwrap();
@@ -911,7 +917,7 @@ impl DocxWriter<'_> {
     fn file_run(&mut self, f: &FileBlock, rpr: &str) -> String {
         let library = crate::store::Store::root_dir();
         let root = self.opts.library_root.unwrap_or(&library);
-        if f.src_kind == "path" && let Some(path) = crate::store::export_path_in(root, &f.src) {
+        if f.src_kind == "path" && let Some(path) = crate::store::own_file(root, &f.src) {
             let rid = self.rel("hyperlink", format!("file://{}", path.display()), true);
             return format!("<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink>", run_text(rpr, &f.name));
         }
@@ -924,23 +930,26 @@ impl DocxWriter<'_> {
     fn blocks(&mut self, bs: &[Block], depth: usize) -> String {
         let mut out = String::new();
         let mut seq: Option<u32> = None; // numId of the running ordered list
-        for b in bs {
+        // The same without what is new: with that rejected the list goes on. A new item with a
+        // number leaves it to the one that counts from it.
+        let (mut old, mut left): (Option<u32>, Option<u32>) = (None, None);
+        for (i, b) in bs.iter().enumerate() {
+            let new = match &b.kind { BlockKind::Table(t) => t.all_rows_revised(), _ => b.paragraph_mark.as_ref().filter(|mark| all_revised(b, mark)) }.is_some_and(|mark| mark.kind == TrackKind::Ins);
+            if !matches!(b.kind, BlockKind::Ordered { .. }) { left = None; if !new { old = None; } }
             match &b.kind {
                 BlockKind::Ordered { seq: explicit } => {
-                    let id = match (explicit, seq) {
+                    let id = match (explicit, left.or(old).filter(|_| !new).or(seq)) {
                         // An explicit start mid-list restarts numbering.
                         (Some(n), _) => {
-                            let id = self.new_num(Some(*n));
-                            seq = Some(id);
-                            id
+                            self.new_num(*n, depth)
                         }
                         (None, Some(id)) => id,
                         (None, None) => {
-                            let id = self.new_num(Some(1));
-                            seq = Some(id);
-                            id
+                            self.new_num(1, depth)
                         }
                     };
+                    seq = Some(id);
+                    if !new { (old, left) = (seq, None); } else if explicit.is_some() { left = seq; }
                     out.push_str(&self.list_item(b, id, depth));
                 }
                 BlockKind::Bullet => {
@@ -949,13 +958,14 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Todo { done } => {
                     seq = None;
-                    let mut text = RichText::plain(if *done { "☑ " } else { "☐ " });
+                    let mut text = RichText::default();
+                    text.push(if *done { "☑ " } else { "☐ " }, Marks { tracked: prefix_revision(b, &bs[..i]), ..Default::default() });
                     let mut rest = b.text.clone();
                     if *done {
                         rest.runs.iter_mut().for_each(|r| r.marks.strike = true);
                     }
                     text.append(&rest);
-                    let ppr = self.ppr(b, Some("ListParagraph"), depth, None);
+                    let ppr = self.ppr(b, Some(self.list_style()), depth, None);
                     out.push_str(&self.para(&text, &ppr, None));
                     out.push_str(&self.blocks(&b.children, depth + 1));
                 }
@@ -984,17 +994,19 @@ impl DocxWriter<'_> {
                         let size = (f32::from(d.lines.clamp(1, 10)) * 12.6).round();
                         letter.update_marks(0..len, |m| { m.size = Some(size); if let Some(f) = &d.font { m.font = Some(f.clone()); } });
                         let line = (f32::from(d.lines.clamp(1, 10)) * 15.6 * 20.).round();
-                        let frame = format!("<w:pPr><w:keepNext/><w:framePr w:dropCap=\"{}\" w:lines=\"{}\" w:hSpace=\"{}\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"text\"/><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{line}\" w:lineRule=\"exact\"/><w:textAlignment w:val=\"baseline\"/></w:pPr>", if d.margin { "margin" } else { "drop" }, d.lines.clamp(1, 10), crate::page::px_to_twips(d.distance));
+                        let mark = b.paragraph_mark.as_ref().filter(|mark| all_revised(b, mark)).map(paragraph_mark).unwrap_or_default();
+                        let frame = format!("<w:pPr><w:keepNext/><w:framePr w:dropCap=\"{}\" w:lines=\"{}\" w:hSpace=\"{}\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"text\"/><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{line}\" w:lineRule=\"exact\"/><w:textAlignment w:val=\"baseline\"/>{mark}</w:pPr>", if d.margin { "margin" } else { "drop" }, d.lines.clamp(1, 10), crate::page::px_to_twips(d.distance));
                         out.push_str(&self.para(&letter, &frame, None));
                         let mut rest = Block::new(BlockKind::Text, b.text.slice(len..b.text.len()));
                         (rest.align, rest.para, rest.bg) = (b.align, b.para, b.bg.clone());
+                        (rest.paragraph_mark, rest.paragraph_format_revision) = (b.paragraph_mark.clone(), b.paragraph_format_revision.clone());
                         rest.ext = b.ext.as_deref().and_then(|e| e.for_split());
                         let ppr = self.ppr(&rest, None, depth, None);
                         out.push_str(&self.para(&rest.text, &ppr, None));
                         out.push_str(&self.blocks(&b.children, depth));
                         continue;
                     }
-                    let ppr = self.ppr(b, None, depth, None);
+                    let ppr = self.ppr(b, self.quote.then_some(QUOTE), depth, None);
                     let mut p = self.para(&b.text, &ppr, None);
                     // 独立成行: Word places it by `m:jc`, not `w:jc`.
                     if b.is_display_equation() && p.matches("<m:oMath>").count() == 1 {
@@ -1011,7 +1023,7 @@ impl DocxWriter<'_> {
                     let mut text = b.text.clone();
                     if let Some(order) = self.heading_orders.get(&b.id) {
                         let first = text.spans().next().map(|(_, m)| m.clone()).unwrap_or_default();
-                        let mut like = Marks { bold: first.bold, italic: first.italic, ..Default::default() };
+                        let mut like = Marks { bold: first.bold, italic: first.italic, tracked: prefix_revision(b, &bs[..i]), ..Default::default() };
                         like.set_regular(first.regular());
                         let mut numbered = RichText::default();
                         numbered.push(&format!("{order} "), like);
@@ -1040,27 +1052,24 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Quote => {
                     seq = None;
-                    for c in &b.children {
-                        let ppr = self.ppr(c, Some("QuoteIntense"), depth, None);
-                        out.push_str(&self.para(&c.text, &ppr, None));
-                        out.push_str(&self.blocks(&c.children, depth));
-                    }
                     if b.children.is_empty() {
-                        let ppr = self.ppr(b, Some("QuoteIntense"), depth, None);
+                        let ppr = self.ppr(b, Some(QUOTE), depth, None);
                         out.push_str(&self.para(&b.text, &ppr, None));
                     }
+                    out.push_str(&self.inside(true, |w| w.contents(&b.children, Some(QUOTE), false)));
                 }
                 BlockKind::Callout { emoji, bg, border, .. } => {
                     seq = None;
-                    out.push_str(&self.callout(b, emoji, bg.as_ref(), border.as_ref()));
+                    out.push_str(&self.inside(false, |w| w.callout(b, emoji, bg.as_ref(), border.as_ref())));
                 }
                 BlockKind::Divider => {
                     seq = None;
-                    out.push_str("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"D9D9D9\"/></w:pBdr></w:pPr></w:p>");
+                    write!(out, "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"D9D9D9\"/></w:pBdr>{}</w:pPr></w:p>", b.paragraph_mark.as_ref().map(paragraph_mark).unwrap_or_default()).unwrap();
                 }
                 BlockKind::PageBreak => {
                     seq = None;
-                    out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+                    let end = b.paragraph_mark.as_ref().map(|mark| format!("<w:pPr>{}</w:pPr>", paragraph_mark(mark))).unwrap_or_default();
+                    write!(out, "<w:p>{end}{}</w:p>", revised(b.paragraph_mark.as_ref(), |_| "<w:r><w:br w:type=\"page\"/></w:r>".into())).unwrap();
                 }
                 BlockKind::Section { setup, raw, source_hf_refs } => {
                     seq = None;
@@ -1078,18 +1087,20 @@ impl DocxWriter<'_> {
                     seq = None;
                     out.push_str(&self.image(b, src, *width, *height, *crop));
                     if let Some(c) = caption {
-                        out.push_str(&self.para(&RichText::plain(c.as_str()), "<w:pPr><w:pStyle w:val=\"Caption\"/></w:pPr>", None));
+                        let mut text = RichText::default();
+                        text.push(c, Marks { tracked: b.paragraph_mark.clone(), ..Default::default() });
+                        out.push_str(&self.para(&text, &format!("<w:pPr><w:pStyle w:val=\"Caption\"/>{}</w:pPr>", b.paragraph_mark.as_ref().map(paragraph_mark).unwrap_or_default()), None));
                     }
                 }
                 BlockKind::Table(t) => {
                     seq = None;
-                    out.push_str(&self.table(t, b.ext.as_ref().and_then(|e| e.table.as_ref())));
+                    out.push_str(&self.inside(false, |w| w.table(t, b.ext.as_ref().and_then(|e| e.table.as_ref()))));
                 }
                 BlockKind::Grid | BlockKind::Column { .. } => {
                     seq = None;
                     // Grid → single-row table; a stray Column degrades to content.
                     if matches!(b.kind, BlockKind::Grid) {
-                        out.push_str(&self.grid(b));
+                        out.push_str(&self.inside(false, |w| w.grid(b)));
                     } else {
                         out.push_str(&self.blocks(&b.children, depth));
                     }
@@ -1137,16 +1148,51 @@ impl DocxWriter<'_> {
 
     /// Bullet / ordered item plus its nested children one level deeper.
     fn list_item(&mut self, b: &Block, num_id: u32, depth: usize) -> String {
-        let ppr = self.ppr(b, Some("ListParagraph"), depth, Some(num_id));
+        let ppr = self.ppr(b, Some(self.list_style()), depth, Some(num_id));
         let mut s = self.para(&b.text, &ppr, None);
         s.push_str(&self.blocks(&b.children, depth + 1));
         s
     }
 
-    fn new_num(&mut self, start: Option<u32>) -> u32 {
+    fn list_style(&self) -> &'static str { if self.quote { QUOTE } else { "ListParagraph" } }
+
+    /// What `f` writes for a container.
+    fn inside(&mut self, quote: bool, f: impl FnOnce(&mut Self) -> String) -> String {
+        let around = (std::mem::replace(&mut self.quote, quote), self.within);
+        self.within += 1;
+        let s = f(self);
+        (self.quote, self.within) = around;
+        s
+    }
+
+    /// The blocks in a quote, a callout or a table cell: lists as in the body,
+    /// other text as plain paragraphs (of `style`).
+    fn contents(&mut self, bs: &[Block], style: Option<&str>, bold: bool) -> String {
+        let mut s = String::new();
+        for run in bs.chunk_by(|a, b| a.kind.is_list() && b.kind.is_list()) {
+            let b = &run[0];
+            if b.kind.is_list() && bold {
+                let mut run = run.to_vec();
+                run.iter_mut().for_each(embolden);
+                s.push_str(&self.blocks(&run, 0));
+            } else if b.kind.is_list() || !b.kind.has_text() {
+                s.push_str(&self.blocks(run, 0));
+            } else {
+                let mut text = b.text.clone();
+                if bold { text.runs.iter_mut().for_each(|r| r.marks.bold = true); }
+                let ppr = self.ppr(b, style, 0, None);
+                s.push_str(&self.para(&text, &ppr, None));
+                s.push_str(&self.blocks(&b.children, 0));
+            }
+        }
+        s
+    }
+
+    /// A list at nesting `level` that begins with `start`.
+    fn new_num(&mut self, start: u32, level: usize) -> u32 {
         let id = self.next_num;
         self.next_num += 1;
-        self.nums.push(Num { id, abstract_id: 1, start });
+        self.nums.push(Num { id, abstract_id: 1 + self.within, start, level });
         id
     }
 
@@ -1168,16 +1214,9 @@ impl DocxWriter<'_> {
         if b.children.is_empty() {
             s.push_str(&self.para(&b.text, "", None));
         }
-        for c in &b.children {
-            if c.kind.has_text() {
-                let ppr = self.ppr(c, None, 0, None);
-                s.push_str(&self.para(&c.text, &ppr, None));
-                s.push_str(&self.blocks(&c.children, 0));
-            } else {
-                s.push_str(&self.blocks(std::slice::from_ref(c), 0));
-            }
-        }
-        s.push_str("</w:tc></w:tr></w:tbl>");
+        s.push_str(&self.contents(&b.children, None, false));
+        end_cell(&mut s);
+        s.push_str("</w:tr></w:tbl>");
         s
     }
 
@@ -1201,7 +1240,7 @@ impl DocxWriter<'_> {
         for c in &b.children {
             write!(s, "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/></w:tcPr>", col(c)).unwrap();
             s.push_str(&self.blocks(&c.children, 0));
-            s.push_str("<w:p/></w:tc>");
+            end_cell(&mut s);
         }
         s.push_str("</w:tr></w:tbl>");
         s
@@ -1214,11 +1253,14 @@ impl DocxWriter<'_> {
         // 表格样式: the style carries borders, fills and the bold parts.
         let styled = look.and_then(|l| crate::table_style::table_style(&l.style).map(|d| (l, d)));
         if let Some((_, d)) = styled && !self.table_styles.contains(&d.id) { self.table_styles.push(d.id); }
-        let mut s = format!("<w:tbl><w:tblPr><w:tblStyle w:val=\"{}\"/><w:tblW w:w=\"0\" w:type=\"auto\"/>", styled.map_or("TableGrid", |(_, d)| d.id));
+        let plain = crate::table_style::is_plain(look);
+        let mut s = String::from("<w:tbl><w:tblPr>");
+        if !plain { write!(s, "<w:tblStyle w:val=\"{}\"/>", styled.map_or("TableGrid", |(_, d)| d.id)).unwrap(); }
+        s.push_str("<w:tblW w:w=\"0\" w:type=\"auto\"/>");
         if styled.is_none() {
             s.push_str("<w:tblBorders>");
             for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
-                write!(s, "<w:{side} w:val=\"single\" w:sz=\"4\" w:color=\"D9D9D9\"/>").unwrap();
+                if plain { write!(s, "<w:{side} w:val=\"none\" w:sz=\"0\"/>").unwrap(); } else { write!(s, "<w:{side} w:val=\"single\" w:sz=\"4\" w:color=\"D9D9D9\"/>").unwrap(); }
             }
             s.push_str("</w:tblBorders>");
         }
@@ -1289,25 +1331,8 @@ impl DocxWriter<'_> {
                 }
                 s.push_str("</w:tcPr>");
                 let bold = r < t.header_rows || (t.header_col && c == 0);
-                let mut wrote = false;
-                for cb in &cell.blocks {
-                    if cb.kind.has_text() {
-                        let mut text = cb.text.clone();
-                        if bold {
-                            text.runs.iter_mut().for_each(|r| r.marks.bold = true);
-                        }
-                        let ppr = self.ppr(cb, None, 0, None);
-                        s.push_str(&self.para(&text, &ppr, None));
-                    } else {
-                        s.push_str(&self.blocks(std::slice::from_ref(cb), 0));
-                    }
-                    s.push_str(&self.blocks(&cb.children, 0));
-                    wrote = true;
-                }
-                if !wrote {
-                    s.push_str("<w:p/>");
-                }
-                s.push_str("</w:tc>");
+                s.push_str(&self.contents(&cell.blocks, None, bold));
+                end_cell(&mut s);
             }
             s.push_str("</w:tr>");
         }
@@ -1322,7 +1347,7 @@ impl DocxWriter<'_> {
             // Remote images are not embedded: keep a clickable link.
             let rid = self.rel("hyperlink", src.to_string(), true);
             let ppr = self.ppr(b, None, 0, None);
-            return format!("<w:p>{ppr}<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink></w:p>", run_text("", src));
+            return format!("<w:p>{ppr}<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink></w:p>", revised(b.paragraph_mark.as_ref(), |del| run_text_el("", src, if del { "w:delText" } else { "w:t" })));
         }
         let library = crate::store::Store::root_dir();
         let root = self.opts.library_root.unwrap_or(&library);
@@ -1332,7 +1357,7 @@ impl DocxWriter<'_> {
                 sniff(&path,&bytes).map(|(ext,mime,px)|(ext,mime,px,bytes))
             })
         } else {
-            crate::store::export_path_in(root, src)
+            crate::store::own_file(root, src)
                 .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (p, bytes)))
                 .and_then(|(p, bytes)| {
                     let (ext, mime, px) = sniff(&p, &bytes)?;
@@ -1348,11 +1373,13 @@ impl DocxWriter<'_> {
         let rid = self.rel("image", format!("media/{name}"), false);
         self.images.push(Media { name, bytes });
         // Display size: explicit w/h (px of the visible part) else natural.
+        let seen = crop.filter(|c| src_rect_from_body_crop(*c).is_some()).unwrap_or([0., 0., 1., 1.]);
+        let natural = natural.map(|(w, h)| (w.max(1) as f32 * (seen[2] - seen[0]), h.max(1) as f32 * (seen[3] - seen[1])));
         let (mut w_px, mut h_px) = match (width, height) {
             (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => natural.map(|(nw, nh)| (w, w * nh as f32 / nw.max(1) as f32)).unwrap_or((w, w)),
-            (None, Some(h)) => natural.map(|(nw, nh)| (h * nw.max(1) as f32 / nh.max(1) as f32, h)).unwrap_or((h, h)),
-            (None, None) => natural.map(|(w, h)| (w as f32, h as f32)).unwrap_or((400., 300.)),
+            (Some(w), None) => natural.map(|(nw, nh)| (w, w * nh / nw)).unwrap_or((w, w)),
+            (None, Some(h)) => natural.map(|(nw, nh)| (h * nw / nh, h)).unwrap_or((h, h)),
+            (None, None) => natural.unwrap_or((400., 300.)),
         };
         // Fit inside the text column.
         let max_px = self.page.content_w();
@@ -1389,7 +1416,9 @@ impl DocxWriter<'_> {
             let wrap_el = wrap.elem();
             let wrap_attr = |a: &'static str| if a == "wrapSquare" || a == "wrapTight" { " w:wrapText=\"largest\"" } else { "" };
             return format!(
-                "<w:p>{}<w:r><w:drawing>\
+                "<w:p>{}{}</w:p>",
+                ppr,
+                revised(b.paragraph_mark.as_ref(), |_| format!("<w:r><w:drawing>\
                  <wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"{rel_h}\" behindDoc=\"{}\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
                  <wp:simplePos x=\"0\" y=\"0\"/>\
                  <wp:positionH relativeFrom=\"column\"><wp:posOffset>0</wp:posOffset></wp:positionH>\
@@ -1398,17 +1427,17 @@ impl DocxWriter<'_> {
                  <wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>\
                  <{wrap_el}{}/><wp:docPr id=\"{doc_pr}\" name=\"图片 {doc_pr}\"/>\
                  <wp:cNvGraphicFramePr/><wp:graphicFrameLocks xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" noChangeAspect=\"1\"/>\
-                 {pic}</wp:anchor></w:drawing></w:r></w:p>",
-                ppr,
+                 {pic}</wp:anchor></w:drawing></w:r>",
                 behind as i32,
-                wrap_attr(wrap_el)
+                wrap_attr(wrap_el)))
             )
         }
         format!(
-            "<w:p>{}<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
+            "<w:p>{}{}</w:p>",
+            ppr,
+            revised(b.paragraph_mark.as_ref(), |_| format!("<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
              <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_pr}\" name=\"图片 {doc_pr}\"/>\
-             {pic}</wp:inline></w:drawing></w:r></w:p>",
-            ppr
+             {pic}</wp:inline></w:drawing></w:r>"))
         )
     }
 
@@ -1618,17 +1647,21 @@ impl DocxWriter<'_> {
             write!(s, "<w:lvl w:ilvl=\"{lvl}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"{text}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"360\"/></w:pPr><w:rPr><w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:hint=\"default\"/></w:rPr></w:lvl>", 360 * (lvl + 1) + 360).unwrap();
         }
         s.push_str("</w:abstractNum>");
-        // abstractNum 1: ordered, decimal → lowerLetter → lowerRoman.
-        s.push_str("<w:abstractNum w:abstractNumId=\"1\"><w:multiLevelType w:val=\"hybridMultilevel\"/>");
-        for lvl in 0..9 {
-            let fmt = match lvl % 3 { 0 => "decimal", 1 => "lowerLetter", _ => "lowerRoman" };
-            write!(s, "<w:lvl w:ilvl=\"{lvl}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{fmt}\"/><w:lvlText w:val=\"%{l}.\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"360\"/></w:pPr></w:lvl>", 360 * (lvl + 1) + 360, l = lvl + 1).unwrap();
+        // The others: ordered, decimal → lowerLetter → lowerRoman. The lists in a container have one
+        // of their own, or a list around it would count on from them.
+        for id in 1..=self.nums.iter().map(|n| n.abstract_id).max().unwrap_or(1) {
+            write!(s, "<w:abstractNum w:abstractNumId=\"{id}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>").unwrap();
+            for lvl in 0..9 {
+                let fmt = match lvl % 3 { 0 => "decimal", 1 => "lowerLetter", _ => "lowerRoman" };
+                write!(s, "<w:lvl w:ilvl=\"{lvl}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{fmt}\"/><w:lvlText w:val=\"%{l}.\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"360\"/></w:pPr></w:lvl>", 360 * (lvl + 1) + 360, l = lvl + 1).unwrap();
+            }
+            s.push_str("</w:abstractNum>");
         }
-        s.push_str("</w:abstractNum>");
         write!(s, "<w:num w:numId=\"{BULLET_NUM}\"><w:abstractNumId w:val=\"0\"/></w:num>").unwrap();
         for n in &self.nums {
-            let ov = n.start.filter(|v| *v != 1).map(|v| format!("<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"{v}\"/></w:lvlOverride>")).unwrap_or_default();
-            write!(s, "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/>{ov}</w:num>", n.id, n.abstract_id).unwrap();
+            // Lists with the same abstractNum are one list to Word, which counts on
+            // from the one before unless this one says where it begins, 1 included.
+            write!(s, "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/><w:lvlOverride w:ilvl=\"{}\"><w:startOverride w:val=\"{}\"/></w:lvlOverride></w:num>", n.id, n.abstract_id, n.level, n.start).unwrap();
         }
         s.push_str("</w:numbering>");
         s
@@ -1652,6 +1685,8 @@ impl DocxWriter<'_> {
 
 /// `Bullet`/`SubPageList` items share this numbering instance.
 const BULLET_NUM: u32 = 3;
+/// The style of the paragraphs in a quote.
+const QUOTE: &str = "QuoteIntense";
 
 const HEADING: [&str; 9] = ["Heading1", "Heading2", "Heading3", "Heading4", "Heading5", "Heading6", "Heading7", "Heading8", "Heading9"];
 
@@ -1687,6 +1722,17 @@ fn iso_date(d: &str) -> Option<String> {
 }
 
 /// `RRGGBB` of a palette color (opaque part only).
+/// Word does not open a cell whose last block isn't a paragraph.
+fn end_cell(s: &mut String) {
+    if s.ends_with("</w:tcPr>") || s.ends_with("</w:tbl>") { s.push_str("<w:p/>"); }
+    s.push_str("</w:tc>");
+}
+
+fn embolden(b: &mut Block) {
+    b.text.runs.iter_mut().for_each(|r| r.marks.bold = true);
+    b.children.iter_mut().for_each(embolden);
+}
+
 fn hex6(c: crate::palette::Rgba) -> String {
     format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
@@ -1827,6 +1873,37 @@ fn revision_attrs(t: &crate::model::Tracked) -> String {
     attrs
 }
 
+/// The end of a paragraph as a revision, in its properties.
+fn paragraph_mark(mark: &crate::model::Tracked) -> String {
+    format!("<w:rPr><w:{}{}/></w:rPr>", if mark.kind == crate::model::TrackKind::Ins { "ins" } else { "del" }, revision_attrs(mark))
+}
+
+/// Runs (`f`: whether they are deleted ones) in the revision they are.
+fn revised(mark: Option<&crate::model::Tracked>, f: impl Fn(bool) -> String) -> String {
+    let Some(mark) = mark else { return f(false) };
+    let del = mark.kind == crate::model::TrackKind::Del;
+    let tag = if del { "del" } else { "ins" };
+    format!("<w:{tag}{}>{}</w:{tag}>", revision_attrs(mark), f(del))
+}
+
+/// Whether all text of `b` came, or goes, with `mark`.
+fn all_revised(b: &Block, mark: &crate::model::Tracked) -> bool {
+    b.text.runs.iter().all(|r| r.marks.tracked.as_ref().is_some_and(|t| crate::editor::revise::same_change(t, mark)))
+}
+
+/// The revision a number or a ☐ written before the text of `b` is part of: that of the end that
+/// makes it a paragraph, new or deleted. Of a paragraph that is divided, the first part with
+/// something that was there has the one it had.
+fn prefix_revision(b: &Block, before: &[Block]) -> Option<crate::model::Tracked> {
+    let whole = |b: &Block, kind| b.text.runs.iter().all(|r| r.marks.tracked.as_ref().is_some_and(|t| t.kind == kind));
+    let end = |b: &Block| b.paragraph_mark.clone().filter(|_| b.kind.has_text() && b.children.is_empty());
+    let last = before.last().and_then(end);
+    if last.as_ref().is_some_and(|t| t.kind == TrackKind::Del) { return last }
+    let parts = before.iter().rev().take_while(|b| end(b).is_some_and(|t| t.kind == TrackKind::Ins));
+    if parts.into_iter().any(|b| !whole(b, TrackKind::Ins)) { return last }
+    b.paragraph_mark.clone().filter(|t| whole(b, t.kind))
+}
+
 fn paragraph_format_properties(format: &crate::model::ParagraphFormat) -> String {
     let mut p = String::new();
     if let Some(bg) = format.bg.as_ref().and_then(|c| crate::palette::bg_swatch(&c.0)) {
@@ -1890,11 +1967,11 @@ fn run_text_el(rpr: &str, s: &str, el: &str) -> String {
 
 /// (extension, mime, natural px size) from magic bytes / file extension.
 fn sniff(path: &std::path::Path, bytes: &[u8]) -> Option<(&'static str, &'static str, Option<(u32, u32)>)> {
-    if bytes.starts_with(b"\\x89PNG\\r\\n\\x1a\\n") {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         let px = (bytes.len() >= 24).then(|| (u32::from_be_bytes(bytes[16..20].try_into().unwrap()), u32::from_be_bytes(bytes[20..24].try_into().unwrap())));
         return Some((".png", "image/png", px));
     }
-    if bytes.starts_with(b"\\xff\\xd8") {
+    if bytes.starts_with(b"\xff\xd8") {
         return Some((".jpg", "image/jpeg", jpeg_size(bytes)));
     }
     if bytes.starts_with(b"GIF8") {
@@ -1906,7 +1983,7 @@ fn sniff(path: &std::path::Path, bytes: &[u8]) -> Option<(&'static str, &'static
         return Some((".bmp", "image/bmp", px));
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some((".webp", "image/webp", None));
+        return Some((".webp", "image/webp", webp_size(bytes)));
     }
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("png") => Some((".png", "image/png", None)),
@@ -1934,6 +2011,17 @@ fn decode_inline_image(src:&str)->Option<(String,Vec<u8>)> {
     };
     let bytes=base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
     Some((extension.into(),bytes))
+}
+
+/// Canvas size of a WebP: extended, lossless or lossy.
+fn webp_size(b: &[u8]) -> Option<(u32, u32)> {
+    let le = |r: std::ops::Range<usize>| b.get(r).map(|b| b.iter().rev().fold(0u32, |n, b| n << 8 | *b as u32));
+    match b.get(12..16)? {
+        b"VP8X" => Some((le(24..27)? + 1, le(27..30)? + 1)),
+        b"VP8L" => le(21..25).map(|n| ((n & 0x3fff) + 1, (n >> 14 & 0x3fff) + 1)),
+        b"VP8 " => Some((le(26..28)? & 0x3fff, le(28..30)? & 0x3fff)),
+        _ => None,
+    }
 }
 
 /// First SOF marker's frame size.
@@ -2441,9 +2529,9 @@ pub(crate) mod tests {
         assert!(body.contains("<w:tblHeader/>") && body.contains("<w:gridSpan w:val=\"2\"/>"));
         assert!(body.contains("<w:vMerge w:val=\"restart\"/>") && body.contains("<w:vMerge/>"));
         assert!(body.contains("子页A"));
-        // Ordered list: run of two shares one numId, restart at 9 another.
+        // Ordered list: run of two shares one numId, restart at 9 another. Both say where they begin.
         let numbering = &parts["word/numbering.xml"];
-        assert!(numbering.contains("startOverride w:val=\"9\""), "{numbering}");
+        assert!(numbering.contains("startOverride w:val=\"1\"") && numbering.contains("startOverride w:val=\"9\""), "{numbering}");
         // Rels cover hyperlink + header/footer/styles.
         let rels = &parts["word/_rels/document.xml.rels"];
         assert!(rels.contains("Target=\"https://example.com\" TargetMode=\"External\""), "{rels}");
@@ -2714,6 +2802,38 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A picture without a size of its own is written as large as it is, and keeps its proportions.
+    #[test]
+    fn a_picture_without_a_size_keeps_its_own() {
+        use base64::Engine as _;
+        let shot = |format| {
+            let mut out = std::io::Cursor::new(vec![]);
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(160, 90, image::Rgb([40, 90, 200]))).write_to(&mut out, format).unwrap();
+            out.into_inner()
+        };
+        let webp = |head: &[u8]| [b"RIFF\0\0\0\0WEBP", head].concat();
+        let all = [
+            ("png", shot(image::ImageFormat::Png)), ("jpeg", shot(image::ImageFormat::Jpeg)), ("gif", shot(image::ImageFormat::Gif)), ("bmp", shot(image::ImageFormat::Bmp)),
+            ("webp", webp(b"VP8X\x0a\0\0\0\0\0\0\0\x9f\0\0\x59\0\0")), ("webp", webp(&[b"VP8L\x05\0\0\0\x2f".as_slice(), &(159u32 | 89 << 14).to_le_bytes()].concat())),
+            ("webp", webp(b"VP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\xa0\0\x5a\0")),
+        ];
+        for (kind, bytes) in all {
+            let src = format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+            for (width, height, crop, want) in [(None, None, None, (160, 90)), (Some(80.), None, None, (80, 45)), (None, Some(180.), None, (320, 180)),
+                (None, None, Some([0.25, 0., 0.75, 1.]), (80, 90)), (Some(40.), None, Some([0.25, 0., 0.75, 1.]), (40, 45))] {
+                let image = Block::new(BlockKind::Image { src_kind: "src".into(), src: src.clone(), width, height, caption: None, crop, wrap: None }, RichText::default());
+                let out = export(&Document { blocks: vec![image], ..Default::default() }, &Options::default());
+                assert_eq!(out.missing, 0, "{:?}", out.warnings);
+                let xml = &unzip(&out.bytes)["word/document.xml"];
+                assert!(xml.contains(&format!("<wp:extent cx=\"{}\" cy=\"{}\"/>", want.0 * 9525, want.1 * 9525)), "{kind} {want:?} {xml}");
+                if kind != "webp" {
+                    let back = import::import(&out.bytes, &Default::default()).unwrap().doc;
+                    assert!(back.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Image { width, height, .. } if (*width, *height) == (Some(want.0 as f32), Some(want.1 as f32)))), "{kind} {want:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn asymmetric_body_image_crop_uses_ooxml_insets_and_round_trips() {
         let src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGIAAQAABQABDQottAAAAABJRU5ErkJggg==";
@@ -2959,6 +3079,185 @@ pub(crate) mod tests {
         assert!(p0.spans().any(|(r, m)| &p0.text[r] == "前面" && m.comment.is_none()));
         let p1 = &doc.blocks[1].text;
         assert!(p1.spans().all(|(_, m)| m.comment.as_deref() == Some("1")));
+    }
+
+    /// Word counts a list on over what stands between its items; the model says the number there.
+    /// Quotes, callouts, columns and tables in a cell and in the body: everything in them is written
+    /// once, lists stay lists, and Word can open the cell.
+    #[test]
+    fn containers_keep_their_lists_and_write_everything_once() {
+        let b = |kind, text: &str| Block::new(kind, RichText::plain(text));
+        let n = |seq, text: &str| b(BlockKind::Ordered { seq }, text);
+        let inside = |tag: &str| {
+            let t = |s: &str| format!("{tag}-{s}.");
+            vec![b(BlockKind::Text, &t("text")), n(Some(4), &t("four")), n(None, &t("five")).with_children(vec![n(None, &t("a")), b(BlockKind::Bullet, &t("dot"))]), b(BlockKind::Todo { done: false }, &t("open")), b(BlockKind::Todo { done: true }, &t("done")), b(BlockKind::Bullet, &t("bullet")), b(BlockKind::Text, &t("end"))]
+        };
+        let quote = |tag: &str| b(BlockKind::Quote, "").with_children(inside(tag));
+        let callout = |tag: &str| b(BlockKind::Callout { emoji: "💡".into(), bg: Some(ColorName("light-yellow".into())), border: None, text_color: None }, "").with_children(inside(tag));
+        let grid = |tag: &str| b(BlockKind::Grid, "").with_children(["l", "r"].map(|c| b(BlockKind::Column { ratio: 0.5 }, "").with_children(inside(&format!("{tag}{c}")))).to_vec());
+        let table = |blocks: Vec<Vec<Block>>| {
+            let mut table = crate::legacy::table_block(vec![vec!["head".into(); blocks.len()], vec!["".into(); blocks.len()]]);
+            let BlockKind::Table(t) = &mut table.kind else { unreachable!() };
+            for (c, blocks) in t.rows[1].iter_mut().zip(blocks) { c.blocks = blocks; }
+            table
+        };
+        let cells = vec![vec![quote("cq")], vec![callout("cc")], vec![grid("cg")], vec![table(vec![inside("ct")])]];
+        let doc = Document { blocks: vec![quote("q"), Block::text("between"), callout("c"), grid("g"), table(cells)], ..Default::default() };
+        let bytes = export(&doc, &Default::default()).bytes;
+        let xml = pureoffice_opc::Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+        for tag in ["q", "c", "gl", "gr", "cq", "cc", "cgl", "cgr", "ct"] {
+            for what in ["text", "four", "five", "a", "dot", "open", "done", "bullet", "end"] { assert_eq!([">", " "].map(|before| xml.matches(&format!("{before}{tag}-{what}.<")).count()).iter().sum::<usize>(), 1, "{tag}-{what}"); }
+        }
+        assert!(!xml.contains("</w:tbl></w:tc>") && !xml.contains("</w:tcPr></w:tc>"));
+        let back = import(&bytes, &Default::default()).unwrap().doc;
+        // Kinds, numbers, texts and what is nested, without ids.
+        fn outline(bs: &[Block], out: &mut String) {
+            for (i, b) in bs.iter().enumerate() {
+                let kind = match &b.kind { BlockKind::Ordered { .. } => format!("{}.", crate::editor::core::ordered_number(bs, i)), BlockKind::Callout { emoji, .. } => format!("callout {emoji}"), BlockKind::Grid | BlockKind::Table(_) => "table".into(), k => format!("{k:?}") };
+                write!(out, "({kind} {}{}", b.text.text, if b.para == Default::default() { "" } else { " with paragraph properties" }).unwrap();
+                if let BlockKind::Table(t) = &b.kind { for c in t.rows.iter().flatten() { out.push('|'); outline(&c.blocks, out); } }
+                // 分栏 comes back as a table.
+                for c in &b.children { if let BlockKind::Column { .. } = c.kind { out.push('|'); outline(&c.children, out); } }
+                if !matches!(b.kind, BlockKind::Grid) { outline(&b.children, out); }
+                out.push_str(")\n");
+            }
+        }
+        let [was, now] = [&doc, &back].map(|d| { let mut s = String::new(); outline(&d.blocks, &mut s); s });
+        assert_eq!(was, now);
+        // What isn't text is written in a quote too.
+        let quote = b(BlockKind::Quote, "").with_children(vec![Block::text("said"), crate::legacy::table_block(vec![vec!["in a quote".into()]])]);
+        let xml = pureoffice_opc::Package::read(&export(&Document { blocks: vec![quote], ..Default::default() }, &Default::default()).bytes).unwrap().text("word/document.xml").unwrap();
+        assert_eq!((xml.matches("said").count(), xml.matches("in a quote").count()), (1, 1));
+    }
+
+    /// 分栏 come back as 分栏 in the library, and as a table without lines on pages, which is
+    /// written for columns again. Whatever columns don't have stays a table.
+    #[test]
+    fn columns_come_back_and_tables_without_lines_stay_without() {
+        let columns = ImportOptions { columns: true, ..Default::default() };
+        let open = |bytes: &[u8], opts: &ImportOptions| import(bytes, opts).unwrap().doc;
+        let save = |doc: &Document| export(doc, &Default::default()).bytes;
+        let main = |bytes: &[u8]| pureoffice_opc::Package::read(bytes).unwrap().text("word/document.xml").unwrap();
+        let col = |ratio, texts: &[&str]| Block::new(BlockKind::Column { ratio }, RichText::default()).with_children(texts.iter().map(|t| Block::text(t)).collect());
+        let doc = Document { blocks: vec![Block::text("before"), Block::new(BlockKind::Grid, RichText::default()).with_children(vec![col(0.2, &["one", "two"]), col(0.5, &[""]), col(0.3, &["three"])]), Block::text("after")], ..Default::default() };
+        let check = |doc: &Document| {
+            assert_eq!(doc.blocks.len(), 3);
+            assert_eq!(doc.blocks[1].kind, BlockKind::Grid);
+            for (c, (ratio, texts)) in doc.blocks[1].children.iter().zip([(0.2, vec!["one", "two"]), (0.5, vec![""]), (0.3, vec!["three"])]) {
+                let BlockKind::Column { ratio: r } = c.kind else { panic!("{:?}", c.kind) };
+                assert!((r - ratio).abs() < 1e-3, "{r} {ratio}");
+                assert_eq!(c.children.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), texts);
+            }
+        };
+        let bytes = save(&doc);
+        let back = open(&bytes, &columns);
+        check(&back);
+        assert_eq!(main(&save(&back)), main(&bytes));
+        // By way of pages.
+        let mut paged = open(&bytes, &Default::default());
+        assert!(matches!(paged.blocks[1].kind, BlockKind::Table(_)) && crate::table_style::is_plain(paged.blocks[1].ext().table.as_ref()));
+        let saved = save(&paged);
+        assert!(!main(&saved).contains("w:val=\"single\""));
+        check(&open(&saved, &columns));
+        // A 标题行 is bold in it, and brings no lines.
+        let (mut core, id) = (crate::editor::core::Core::new(paged.clone()), paged.blocks[1].id);
+        assert!(core.set_table_look(id, |_, rows, _| *rows = 1));
+        let look = core.block(id).unwrap().ext().table.unwrap();
+        assert_eq!(crate::table_style::cell_look(core.table(id).unwrap(), &look, 0, 0), crate::table_style::CellLook { bold: true, ..Default::default() });
+        assert!(crate::table_style::is_plain(Some(&look)));
+        // Its look is saved in the library's format, and with a row more it has no lines either.
+        let xml = crate::docxml::serialize(&paged);
+        assert_eq!(crate::docxml::parse(&xml).unwrap().blocks[1].ext().table, paged.blocks[1].ext().table);
+        let BlockKind::Table(t) = &mut paged.blocks[1].kind else { unreachable!() };
+        t.rows.push(t.rows[0].iter().map(|_| crate::model::TableCell::empty()).collect());
+        t.row_revisions.push(None);
+        let taller = open(&save(&paged), &columns);
+        assert!(matches!(&taller.blocks[1].kind, BlockKind::Table(t) if t.rows.len() == 2) && crate::table_style::is_plain(taller.blocks[1].ext().table.as_ref()));
+
+        // (what is changed in the file, whether it has no lines still)
+        let with = |from: &str, to: &str| {
+            let mut package = pureoffice_opc::Package::read(&bytes).unwrap();
+            let xml = package.text("word/document.xml").unwrap();
+            assert!(xml.contains(from), "{from}");
+            package.put("word/document.xml", xml.replacen(from, to, 1), None);
+            package.write()
+        };
+        let line = "<w:insideV w:val=\"single\" w:sz=\"4\"/></w:tblBorders>";
+        let run = "<w:r><w:t>x</w:t></w:r>";
+        for (from, to, plain) in [
+            ("</w:tblBorders>", line, false),
+            ("<w:tbl><w:tblPr>", "<w:tbl><w:tblPr><w:tblStyle w:val=\"TableGrid\"/>", false),
+            ("<w:tcPr>", "<w:tcPr><w:tcBorders><w:bottom w:val=\"single\" w:sz=\"4\"/></w:tcBorders>", false),
+            ("<w:tcPr>", "<w:tcPr><w:shd w:val=\"clear\" w:fill=\"FFFF00\"/>", true),
+            ("<w:tcPr>", "<w:tcPr><w:vAlign w:val=\"center\"/>", true),
+            ("<w:tr>", "<w:tr><w:trPr><w:tblHeader/></w:trPr>", true),
+        ] {
+            for opts in [&columns, &Default::default()] {
+                let doc = open(&with(from, to), opts);
+                assert!(matches!(doc.blocks[1].kind, BlockKind::Table(_)), "{to}");
+                assert_eq!(crate::table_style::is_plain(doc.blocks[1].ext().table.as_ref()), plain, "{to}");
+            }
+        }
+        let revised = open(&with("</w:tcPr>", &format!("</w:tcPr><w:p><w:ins w:id=\"1\" w:author=\"a\" w:date=\"2026-01-01T00:00:00Z\">{run}</w:ins></w:p>")), &columns);
+        assert!(matches!(revised.blocks[1].kind, BlockKind::Grid) && revised.blocks[1].children[0].children[0].text.runs[0].marks.tracked.is_some());
+        // As other programs write them: every line, and what doesn't show.
+        let theirs = with("</w:tblBorders>", "<w:insideH w:val=\"nil\"/><w:insideV w:val=\"nil\"/></w:tblBorders>");
+        check(&open(&theirs, &columns));
+    }
+
+    #[test]
+    fn lists_in_a_cell_keep_their_kind_numbers_and_levels() {
+        let b = |kind, text: &str| Block::new(kind, RichText::plain(text));
+        let n = |seq, text: &str| b(BlockKind::Ordered { seq }, text);
+        let cell = || vec![b(BlockKind::Text, "text"), n(Some(4), "four"), n(None, "five").with_children(vec![n(None, "a"), b(BlockKind::Bullet, "dot")]), n(None, "six"), b(BlockKind::Bullet, "bullet"), b(BlockKind::Todo { done: false }, "to do"), n(None, "one")];
+        let mut table = crate::legacy::table_block(vec![vec!["".into(), "".into()], vec!["".into(), "".into()]]);
+        let BlockKind::Table(t) = &mut table.kind else { unreachable!() };
+        t.header_rows = 1;
+        for (r, c) in [(0, 0), (1, 1)] { t.rows[r][c].blocks = cell(); }
+        let back = import(&export(&Document { blocks: vec![table], ..Default::default() }, &Default::default()).bytes, &Default::default()).unwrap().doc;
+        let BlockKind::Table(t) = &back.blocks[0].kind else { panic!("{:?}", back.blocks[0].kind) };
+        for (r, c) in [(0, 0), (1, 1)] {
+            let (was, now) = (cell(), &t.rows[r][c].blocks);
+            assert_eq!(now.iter().map(|b| b.text.text.trim_start_matches("☐ ")).collect::<Vec<_>>(), was.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>());
+            let number = |list: &[Block], i: usize| matches!(list[i].kind, BlockKind::Ordered { .. }).then(|| crate::editor::core::ordered_number(list, i));
+            assert_eq!((0..7).map(|i| number(now, i)).collect::<Vec<_>>(), (0..7).map(|i| number(&was, i)).collect::<Vec<_>>());
+            assert!(matches!(now[4].kind, BlockKind::Bullet));
+            let kids = &now[2].children;
+            assert!(kids.len() == 2 && number(kids, 0) == Some(1) && matches!(kids[1].kind, BlockKind::Bullet), "{kids:?}");
+            // 标题行 is bold, in what is nested as well.
+            assert!(now[1..].iter().chain(kids).all(|b| b.text.runs.iter().all(|m| m.marks.bold == (r == 0))));
+        }
+    }
+
+    #[test]
+    fn import_lists_that_go_on_after_something_else() {
+        let numbering = r#"<?xml version="1.0"?><w:numbering xmlns:w="x">
+            <w:abstractNum w:abstractNumId="7">
+              <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+              <w:lvl w:ilvl="1"><w:start w:val="3"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%2."/></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="7"/></w:num>
+            <w:num w:numId="2"><w:abstractNumId w:val="7"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>
+        </w:numbering>"#;
+        let p = |list: Option<(u32, u32)>| format!("<w:p>{}<w:r><w:t>x</w:t></w:r></w:p>", list.map_or(String::new(), |(num, level)| format!(r#"<w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr></w:pPr>"#)));
+        let body: String = [Some((1, 0)), Some((1, 0)), None, Some((1, 0)), Some((1, 1)), Some((1, 1)), Some((1, 0)), Some((1, 1)), Some((2, 0)), Some((2, 0)), Some((1, 0))].into_iter().map(p).collect();
+        let doc = import(&mk_docx(&[("word/numbering.xml", numbering), ("word/document.xml", &format!(r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>{body}</w:body></w:document>"#))]), &ImportOptions::default()).unwrap().doc;
+        let seqs = |blocks: &[Block]| blocks.iter().map(|b| if let BlockKind::Ordered { seq } = b.kind { Some(seq) } else { None }).collect::<Vec<_>>();
+        assert_eq!(seqs(&doc.blocks), [Some(Some(1)), Some(None), None, Some(Some(3)), Some(None), Some(Some(1)), Some(None), Some(Some(5))]);
+        assert_eq!(seqs(&doc.blocks[3].children), [Some(Some(3)), Some(None)]);
+        assert_eq!(seqs(&doc.blocks[4].children), [Some(Some(3))]);
+        let numbers: Vec<u32> = [0, 1, 3, 4, 5, 6, 7].into_iter().map(|i| crate::editor::core::ordered_number(&doc.blocks, i)).collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 1, 2, 5]);
+        // Saved and opened again they are the same.
+        let back = import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        assert_eq!([0, 1, 3, 4, 5, 6, 7].map(|i| crate::editor::core::ordered_number(&back.blocks, i)).to_vec(), numbers);
+        assert_eq!(crate::editor::core::ordered_number(&back.blocks[4].children, 0), 3);
+        // Items in a table count between those before and after it.
+        let one = p(Some((1, 0)));
+        let body = format!("{one}<w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/></w:tblGrid><w:tr><w:tc>{one}{one}</w:tc></w:tr></w:tbl>{one}");
+        let doc = import(&mk_docx(&[("word/numbering.xml", numbering), ("word/document.xml", &format!(r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>{body}</w:body></w:document>"#))]), &ImportOptions::default()).unwrap().doc;
+        let BlockKind::Table(t) = &doc.blocks[1].kind else { panic!("{:?}", doc.blocks[1].kind) };
+        assert_eq!((seqs(&doc.blocks), seqs(&t.rows[0][0].blocks)), (vec![Some(Some(1)), None, Some(Some(4))], vec![Some(Some(2)), Some(None)]));
     }
 
     #[test]
@@ -3992,6 +4291,71 @@ pub(crate) mod tests {
         assert_eq!(back.page.header.text, "第一行\n第二行", "{:?}", back.page.header);
         assert!(back.page.footer.text.starts_with("左\n右"));
         assert!(back.page.footer.page_number);
+    }
+
+    /// One list can have numbers at some levels and bullets at others.
+    #[test]
+    fn numbers_and_bullets_of_one_list() {
+        let n = |text: &str| Block::new(BlockKind::Ordered { seq: None }, RichText::plain(text));
+        let doc = Document { blocks: vec![
+            n("one").with_children(vec![n("a").with_children(vec![n("i"), n("ii")]), n("b").with_children(vec![n("i")])]), n("two"),
+        ], ..Default::default() };
+        let mut package = pureoffice_opc::Package::read(&export(&doc, &Default::default()).bytes).unwrap();
+        let xml = package.text("word/numbering.xml").unwrap();
+        fn kinds(bs: &[Block], out: &mut String) {
+            for (i, b) in bs.iter().enumerate() {
+                match b.kind { BlockKind::Ordered { .. } => *out += &crate::editor::core::ordered_number(bs, i).to_string(), BlockKind::Bullet => out.push('•'), _ => out.push('-') }
+                if !b.children.is_empty() { out.push('('); kinds(&b.children, out); out.push(')'); }
+            }
+        }
+        for (fmt, expected) in [("lowerLetter", "1(•(12)•(1))2"), ("decimal", "•(1(12)2(1))•"), ("lowerRoman", "1(1(••)2(•))2")] {
+            package.put("word/numbering.xml", xml.replace(&format!("<w:numFmt w:val=\"{fmt}\"/>"), "<w:numFmt w:val=\"bullet\"/>"), None);
+            let back = import(&package.write(), &Default::default()).unwrap().doc;
+            let mut out = String::new();
+            kinds(&back.blocks, &mut out);
+            assert_eq!(out, expected, "{fmt}");
+            let again = import(&export(&back, &Default::default()).bytes, &Default::default()).unwrap().doc;
+            let mut out = String::new();
+            kinds(&again.blocks, &mut out);
+            assert_eq!(out, expected, "{fmt} again");
+        }
+    }
+
+    /// A paragraph between nested items is in the item around them, so that those after it
+    /// stay nested; one before an item that isn't, or before another list, is not.
+    #[test]
+    fn nested_items_go_on_after_a_paragraph() {
+        let n = |seq, text: &str| Block::new(BlockKind::Ordered { seq }, RichText::plain(text));
+        let dot = |text: &str| Block::new(BlockKind::Bullet, RichText::plain(text));
+        let doc = Document { blocks: vec![
+            n(None, "one").with_children(vec![n(None, "a").with_children(vec![n(None, "i"), Block::text("in a"), n(Some(2), "ii")]), Block::text("in one"), n(Some(2), "b")]),
+            Block::text("outside"),
+            n(Some(2), "two"),
+            dot("dot").with_children(vec![dot("ring"), Block::text("in dot"), dot("ring too")]),
+            Block::text("end"),
+        ], ..Default::default() };
+        fn outline(bs: &[Block], depth: usize, out: &mut Vec<String>) {
+            for (i, b) in bs.iter().enumerate() {
+                let marker = match b.kind { BlockKind::Ordered { .. } => crate::editor::core::ordered_marker(crate::editor::core::ordered_number(bs, i), depth), BlockKind::Bullet => "•".into(), _ => "-".into() };
+                out.push(format!("{}{marker} {}", " ".repeat(depth), b.text.text));
+                outline(&b.children, depth + 1, out);
+            }
+        }
+        let of = |doc: &Document| { let mut out = vec![]; outline(&doc.blocks, 0, &mut out); out };
+        let bytes = export(&doc, &Default::default()).bytes;
+        let back = import(&bytes, &Default::default()).unwrap().doc;
+        assert_eq!(of(&back), of(&doc));
+        assert_eq!(of(&crate::doc::import(&crate::doc_write::export(&doc)).unwrap()), of(&doc));
+        // A list of its own begins outside, with what is before it.
+        let mut package = pureoffice_opc::Package::read(&bytes).unwrap();
+        let xml = package.text("word/numbering.xml").unwrap();
+        let id = package.text("word/document.xml").unwrap().split("<w:ilvl w:val=\"1\"/><w:numId w:val=\"").nth(2).unwrap().split('"').next().unwrap().to_string();
+        let other = xml.replace(&format!("<w:num w:numId=\"{id}\"><w:abstractNumId w:val=\"1\"/>"), &format!("<w:num w:numId=\"{id}\"><w:abstractNumId w:val=\"77\"/>"));
+        assert_ne!(other, xml);
+        let at = other.find("<w:num ").unwrap();
+        package.put("word/numbering.xml", format!("{}<w:abstractNum w:abstractNumId=\"77\"><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"lowerLetter\"/><w:lvlText w:val=\"%2)\"/></w:lvl></w:abstractNum>{}", &other[..at], &other[at..]), None);
+        let back = import(&package.write(), &Default::default()).unwrap().doc;
+        assert_eq!(of(&back)[..7], ["1. one", " a. a", "  i. i", "  - in a", "  ii. ii", "- in one", "2. b"]);
     }
 
     #[test]

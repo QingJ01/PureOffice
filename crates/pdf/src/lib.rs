@@ -14,7 +14,7 @@ use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIde
 use hayro::hayro_syntax::page::{Page, Rotation};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}};
 
 #[derive(Debug)]
 pub enum Error {
@@ -234,13 +234,7 @@ impl Pdf {
     /// Every character of page `ix` in drawing order, with its box.
     pub fn chars(&self, ix: usize) -> Vec<Char> {
         let Ok(doc) = Doc::new(self.bytes.clone()) else { return vec![] };
-        let Some(page) = doc.pages().get(ix) else { return vec![] };
-        let (w, h) = page.render_dimensions();
-        let cache = InterpreterCache::new();
-        let mut ctx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0., 0., w as f64, h as f64), &cache, page.xref(), settings());
-        let mut dev = Collect::default();
-        interpret_page(page, &mut ctx, &mut dev);
-        dev.out
+        page_chars(&doc, ix, &InterpreterCache::new())
     }
 
     /// The plain text of page `ix`: characters in drawing order, a newline
@@ -251,29 +245,113 @@ impl Pdf {
 
     /// Every case-insensitive occurrence of `query`, page by page.
     pub fn search(&self, query: &str) -> Vec<Hit> {
-        let q: Vec<char> = query.to_lowercase().chars().collect();
-        if q.is_empty() {
-            return vec![];
+        self.text_index(1).search(query)
+    }
+
+    /// The text of every page for searching. `threads` read pages side by
+    /// side, each parsing the file once.
+    pub fn text_index(&self, threads: usize) -> TextIndex {
+        let next = AtomicUsize::new(0);
+        let read = || {
+            let Ok(doc) = Doc::new(self.bytes.clone()) else { return vec![] };
+            let cache = InterpreterCache::new();
+            let mut out = vec![];
+            loop {
+                let page = next.fetch_add(1, Ordering::Relaxed);
+                if page >= self.len() { return out }
+                out.push((page, PageText::new(&page_chars(&doc, page, &cache))));
+            }
+        };
+        let threads = threads.min(self.len());
+        let mut pages: Vec<(usize, PageText)> = if threads < 2 { read() } else {
+            std::thread::scope(|s| {
+                let workers: Vec<_> = (0..threads).map(|_| s.spawn(read)).collect();
+                workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+            })
+        };
+        pages.sort_unstable_by_key(|p| p.0);
+        TextIndex { pages }
+    }
+}
+
+fn page_chars<'a>(doc: &'a Doc, ix: usize, cache: &InterpreterCache<'a>) -> Vec<Char> {
+    let Some(page) = doc.pages().get(ix) else { return vec![] };
+    let (w, h) = page.render_dimensions();
+    let mut ctx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0., 0., w as f64, h as f64), cache, page.xref(), settings());
+    let mut dev = Collect::default();
+    interpret_page(page, &mut ctx, &mut dev);
+    dev.out
+}
+
+/// What searching a file needs of its text (`Pdf::text_index`).
+pub struct TextIndex { pages: Vec<(usize, PageText)> }
+
+struct PageText {
+    /// The page's text in lower case.
+    hay: String,
+    /// For every character of `hay` the glyph it came from; `BREAK` for
+    /// inserted line breaks.
+    owner: Vec<u32>,
+    boxes: Boxes,
+}
+
+const BREAK: u32 = u32::MAX;
+
+/// The glyphs' boxes. A long file has millions: upright ones take a quarter
+/// of the room, as left and right edges, and the top and bottom of each row
+/// with its first glyph.
+enum Boxes { Upright(Vec<(f32, f32)>, Vec<(u32, f32, f32)>), Any(Vec<Quad>) }
+
+impl Boxes {
+    fn new(chars: &[Char]) -> Boxes {
+        if chars.iter().any(|c| { let [a, b, c, d] = c.quad; (a.0, a.1, b.0, c.1) != (c.0, b.1, d.0, d.1) }) {
+            return Boxes::Any(chars.iter().map(|c| c.quad).collect());
         }
+        let mut rows: Vec<(u32, f32, f32)> = vec![];
+        for (i, c) in chars.iter().enumerate() {
+            let (top, bottom) = (c.quad[0].1, c.quad[2].1);
+            if rows.last().is_none_or(|r| (r.1, r.2) != (top, bottom)) { rows.push((i as u32, top, bottom)); }
+        }
+        Boxes::Upright(chars.iter().map(|c| (c.quad[0].0, c.quad[1].0)).collect(), rows)
+    }
+
+    fn quad(&self, i: u32) -> Quad {
+        match self {
+            Boxes::Any(quads) => quads[i as usize],
+            Boxes::Upright(x, rows) => {
+                let ((left, right), (_, top, bottom)) = (x[i as usize], rows[rows.partition_point(|r| r.0 <= i) - 1]);
+                [(left, top), (right, top), (left, bottom), (right, bottom)]
+            }
+        }
+    }
+}
+
+impl PageText {
+    fn new(chars: &[Char]) -> PageText {
+        let (text, owner) = join(chars);
+        let hay = text.to_lowercase();
+        // `to_lowercase` can change lengths (rare); fall back to exact chars then.
+        let hay = if hay.chars().count() == owner.len() { hay } else { text };
+        PageText { hay, owner: owner.into_iter().map(|c| c.map_or(BREAK, |c| c as u32)).collect(), boxes: Boxes::new(chars) }
+    }
+}
+
+impl TextIndex {
+    /// Every case-insensitive occurrence of `query`, page by page.
+    pub fn search(&self, query: &str) -> Vec<Hit> {
+        let q = query.to_lowercase();
+        let n = q.chars().count();
         let mut hits = vec![];
-        for page in 0..self.len() {
-            let chars = self.chars(page);
-            let (text, owner) = join(&chars);
-            let hay: Vec<char> = text.to_lowercase().chars().collect();
-            // `to_lowercase` can change lengths (rare); fall back to exact chars then.
-            let hay = if hay.len() == owner.len() { hay } else { text.chars().collect() };
-            let mut i = 0;
-            while i + q.len() <= hay.len() {
-                if hay[i..i + q.len()] == q[..] {
-                    let used: Vec<Char> = owner[i..i + q.len()].iter().flatten().map(|&c| chars[c].clone()).collect();
-                    let rects = line_rects(&used);
-                    if !rects.is_empty() {
-                        hits.push(Hit { page, rects });
-                    }
-                    i += q.len();
-                } else {
-                    i += 1;
-                }
+        if n == 0 { return hits }
+        for (page, text) in &self.pages {
+            // The match's place in bytes, and in characters.
+            let (mut byte, mut i) = (0, 0);
+            for (at, _) in text.hay.match_indices(&q) {
+                i += text.hay[byte..at].chars().count();
+                byte = at;
+                let used = text.owner[i..i + n].iter().filter(|&&c| c != BREAK).map(|&c| text.boxes.quad(c));
+                let rects = quad_rects(&merge_quads(used));
+                if !rects.is_empty() { hits.push(Hit { page: *page, rects }); }
             }
         }
         hits
@@ -282,16 +360,20 @@ impl Pdf {
 
 /// One box per line for a run of characters (a selection or a match).
 pub fn line_rects(chars: &[Char]) -> Vec<(f32, f32, f32, f32)> {
-    line_quads(chars).iter().filter_map(|q|mapped_rect(Affine::IDENTITY,q)).collect()
+    quad_rects(&line_quads(chars))
 }
 
-fn line_gap(a:&Char,b:&Char)->Option<f32> {
-    let (ux,uy)=(a.quad[3].0-a.quad[2].0,a.quad[3].1-a.quad[2].1);let len=ux.hypot(uy);
-    let (vx,vy)=(b.quad[3].0-b.quad[2].0,b.quad[3].1-b.quad[2].1);let other=vx.hypot(vy);
+fn quad_rects(quads:&[Quad])->Vec<(f32,f32,f32,f32)> {quads.iter().filter_map(|q|mapped_rect(Affine::IDENTITY,q)).collect()}
+
+fn line_gap(a:&Char,b:&Char)->Option<f32> {quad_gap(&a.quad,&b.quad)}
+
+fn quad_gap(a:&Quad,b:&Quad)->Option<f32> {
+    let (ux,uy)=(a[3].0-a[2].0,a[3].1-a[2].1);let len=ux.hypot(uy);
+    let (vx,vy)=(b[3].0-b[2].0,b[3].1-b[2].1);let other=vx.hypot(vy);
     if len<=0. || other<=0. {return None;}
     let (ux,uy)=(ux/len,uy/len);
-    let height=|c:&Char|(c.quad[2].0-c.quad[0].0).hypot(c.quad[2].1-c.quad[0].1);
-    let (dx,dy)=(b.quad[2].0-a.quad[2].0,b.quad[2].1-a.quad[2].1);
+    let height=|c:&Quad|(c[2].0-c[0].0).hypot(c[2].1-c[0].1);
+    let (dx,dy)=(b[2].0-a[2].0,b[2].1-a[2].1);
     ((ux*vx+uy*vy)/other>0.999 && (dx*uy-dy*ux).abs()<height(a).min(height(b))*0.5 && dx*ux+dy*uy>=-1.).then_some(dx*ux+dy*uy-len)
 }
 
@@ -304,11 +386,13 @@ fn merge_quad(a:Quad,b:Quad)->Quad {
 }
 
 /// Native glyph orientation, including page and text-matrix rotation.
-pub fn line_quads(chars:&[Char])->Vec<Quad> {
+pub fn line_quads(chars:&[Char])->Vec<Quad> {merge_quads(chars.iter().map(|c|c.quad))}
+
+fn merge_quads(quads:impl Iterator<Item=Quad>)->Vec<Quad> {
     let mut out=vec![];let mut prev=None;
-    for c in chars {
-        if let Some(p)=prev && line_gap(p,c).is_some() && let Some(q)=out.last_mut() {*q=merge_quad(*q,c.quad);}
-        else {out.push(c.quad);}
+    for c in quads {
+        if let Some(p)=prev && quad_gap(&p,&c).is_some() && let Some(q)=out.last_mut() {*q=merge_quad(*q,c);}
+        else {out.push(c);}
         prev=Some(c);
     }out
 }
@@ -889,8 +973,16 @@ impl Pdf {
     }
 
     /// Supported editable annotations of page `ix`, in rendered page points.
-    pub fn annots(&self, ix: usize) -> Vec<Anno> {
+    pub fn annots(&self, ix: usize) -> Vec<Anno> { Doc::new(self.bytes.clone()).map(|doc| Self::annots_in(&doc, ix)).unwrap_or_default() }
+
+    /// Those of every page that has any. Reads the file once, which asking
+    /// page by page does each time.
+    pub fn all_annots(&self) -> Vec<(usize, Vec<Anno>)> {
         let Ok(doc) = Doc::new(self.bytes.clone()) else { return vec![] };
+        (0..doc.pages().len()).map(|ix| (ix, Self::annots_in(&doc, ix))).filter(|(_, a)| !a.is_empty()).collect()
+    }
+
+    fn annots_in(doc: &Doc, ix: usize) -> Vec<Anno> {
         let Some(page) = doc.pages().get(ix) else { return vec![] };
         let t = page.initial_transform(true).to_kurbo();
         let mut out = vec![];
@@ -1812,6 +1904,63 @@ mod tests {
         assert_eq!(fixture(&oversized).text(0),"W");
     }
 
+    /// The index finds what looking through `chars` page by page finds,
+    /// however many threads read the pages.
+    #[test]
+    fn text_index_finds_what_reading_each_page_finds() {
+        let by_page=|pdf:&Pdf,query:&str| {
+            let q:Vec<char>=query.to_lowercase().chars().collect();let mut hits=vec![];
+            for page in 0..pdf.len() {
+                let chars=pdf.chars(page);let (text,owner)=join(&chars);
+                let hay:Vec<char>=text.to_lowercase().chars().collect();
+                let hay=if hay.len()==owner.len() {hay} else {text.chars().collect()};
+                let mut i=0;
+                while i+q.len()<=hay.len() {
+                    if hay[i..i+q.len()]!=q[..] {i+=1;continue;}
+                    let used:Vec<Char>=owner[i..i+q.len()].iter().flatten().map(|&c|chars[c].clone()).collect();
+                    let rects=line_rects(&used);if !rects.is_empty() {hits.push(Hit {page,rects});}
+                    i+=q.len();
+                }
+            }
+            hits
+        };
+        let sample=std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../docs/artifacts/m2-sample.pdf")).unwrap();
+        let mut long=Pdf::open(sample.clone()).unwrap();
+        while long.len()<40 {long=Pdf::open(long.merge(&sample).unwrap()).unwrap();}
+        // Turned pages, a ligature glyph, and `İ`, longer in lower case.
+        long=Pdf::open(long.update(&[(1,PageEdit {rotate:Some(90),..Default::default()}),(3,PageEdit {rotate:Some(180),..Default::default()})],&Default::default()).unwrap()).unwrap();
+        let odd=|text:&str| {
+            let content=format!("BT /F1 14 Tf 10 100 Td /Span << /ActualText <{text}> >> BDC (W) Tj EMC (X) Tj 0 -40 Td (Xx x) Tj ET");
+            Pdf::open(pdf_objects(&[
+                "<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                &format!("<< /Length {} >>\nstream\n{content}\nendstream",content.len()),
+            ])).unwrap()
+        };
+        let mut found=0;
+        for pdf in [long,odd("FEFF006600660069"),odd("FEFF0130")] {
+            let indexes=[1,3,64].map(|threads|pdf.text_index(threads));
+            for query in ["PDF","pdf","的","列表项","e","x","ffix","fi","X\nX","İ","i","\n"," ","","zzqx"] {
+                let want=if query.is_empty() {vec![]} else {by_page(&pdf,query)};found+=want.len();
+                for index in &indexes {assert_eq!(index.search(query),want,"{query:?}");}
+                assert_eq!(pdf.search(query),want);
+            }
+        }
+        assert!(found>300,"{found}");
+    }
+
+    #[test]
+    fn boxes_give_back_every_glyphs_quad() {
+        let sample=Pdf::open(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../docs/artifacts/m2-sample.pdf")).unwrap()).unwrap();
+        let chars=sample.chars(0);let upright=Boxes::new(&chars);
+        assert!(matches!(&upright,Boxes::Upright(x,rows) if x.len()==chars.len()&&rows.len()*4<x.len()));
+        let mut turned=chars.clone();turned.last_mut().unwrap().quad=[(1.,2.),(3.,4.),(5.,6.),(7.,8.)];
+        let any=Boxes::new(&turned);assert!(matches!(any,Boxes::Any(_)));
+        for i in 0..chars.len() {assert_eq!((upright.quad(i as u32),any.quad(i as u32)),(chars[i].quad,turned[i].quad),"{i}");}
+        assert!(matches!(Boxes::new(&[]),Boxes::Upright(..)));
+    }
+
     #[test]
     fn text_geometry_and_markup_follow_page_and_text_rotation() {
         let source=Pdf::open(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../docs/artifacts/m2-sample.pdf")).unwrap()).unwrap();
@@ -1904,6 +2053,7 @@ mod tests {
         assert!(reordered.annots(0).is_empty());assert_eq!(reordered.annots(1).len(),3);
         let merged=Pdf::open(reordered.merge(reordered.bytes()).unwrap()).unwrap();
         assert_eq!(merged.len(),4);assert_eq!(merged.annots(1).len(),3);assert_eq!(merged.annots(3).len(),3);
+        assert_eq!(format!("{:?}",merged.all_annots()),format!("{:?}",[1,3].map(|i|(i,merged.annots(i)))),"all at once, page by page");
         assert!(merged.render_editor(1,1.).unwrap().rgba.as_chunks::<4>().0.iter().any(|p|p[0]>220&&p[1]<70&&p[2]<70),"unsupported appearance remains rendered");
         let over_ink_points=std::iter::repeat_n("1",MAX_INK_POINTS*2+1).collect::<Vec<_>>().join(" ");
         let over_ink=format!("<< /Type /Annot /Subtype /Ink /Rect [0 0 10 10] /InkList [[{over_ink_points}]] >>");

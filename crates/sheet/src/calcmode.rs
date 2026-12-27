@@ -80,10 +80,21 @@ impl Workbook {
         self.model.evaluate_pending();
     }
 
-    /// After an edit: evaluates, all of it unless calculation is manual.
+    /// After an edit: evaluates what it has an effect on, unless calculation
+    /// is manual.
     pub fn auto_evaluate(&mut self) {
         self.sync_calc();
         if self.calc_mode() != CalcMode::Manual { self.model.evaluate(); }
+    }
+
+    /// Runs an edit and evaluates once after it. IronCalc evaluates in each of
+    /// its own edits, so an edit with [`Workbook::auto_evaluate`] after it did
+    /// everything twice, and one made of `n` inputs `n + 1` times.
+    pub fn evaluate_once<T>(&mut self, edit: impl FnOnce(&mut Workbook) -> T) -> T {
+        self.model.pause_evaluation();
+        let out = edit(self);
+        self.auto_evaluate();
+        out
     }
 
     /// Whether 模拟运算表 follow every edit.
@@ -91,7 +102,7 @@ impl Workbook {
 
     /// 开始计算 (F9): every formula and 模拟运算表.
     pub fn recalc(&mut self) -> Result<(), String> {
-        self.model.evaluate();
+        self.model.evaluate_all();
         if self.has_data_tables() { self.refresh_data_tables()?; }
         Ok(())
     }
@@ -158,6 +169,34 @@ mod tests {
         let mut r = pureoffice_opc::compatibility::Report::default();
         crate::ext::compat(&other, FileKind::Ods, &mut r);
         assert!(r.issues.iter().any(|i| i.code == "sheet.calc-mode"));
+    }
+
+    /// An edit is evaluated once, after it, however many inputs it is made of.
+    #[test]
+    fn evaluate_once_waits_for_the_end_of_the_edit() {
+        let mut wb = Workbook::new("calc");
+        for (r, c, v) in [(1, 1, "1"), (2, 1, "1"), (1, 2, "=A1+A2")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        let during = wb.evaluate_once(|w| {
+            w.model.set_user_input(0, 1, 1, "5").unwrap();
+            let one = shown(w, 0, 1, 2);
+            w.model.set_user_input(0, 2, 1, "6").unwrap();
+            [one, shown(w, 0, 1, 2)]
+        });
+        assert_eq!((during, shown(&wb, 0, 1, 2)), (["2".into(), "2".into()], "11".into()));
+        // The model evaluates by itself again, also after an edit that failed half way.
+        wb.model.set_user_input(0, 1, 1, "7").unwrap();
+        assert_eq!(shown(&wb, 0, 1, 2), "13");
+        assert!(wb.evaluate_once(|w| { w.model.set_user_input(0, 1, 3, "=B1*2")?; w.model.set_user_input(0, 0, 0, "x") }).is_err());
+        assert_eq!(shown(&wb, 0, 1, 3), "26");
+        wb.model.set_user_input(0, 1, 1, "8").unwrap();
+        assert_eq!(shown(&wb, 0, 1, 3), "28");
+        assert_eq!((wb.replace_all("6", "1"), shown(&wb, 0, 1, 2)), (1, "9".into()));
+        // Manual calculation: only what was just entered gets a result.
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.evaluate_once(|w| { w.model.set_user_input(0, 1, 1, "100").unwrap(); w.model.set_user_input(0, 1, 4, "=B1+1").unwrap(); });
+        assert_eq!([(1, 2), (1, 3), (1, 4)].map(|(r, c)| shown(&wb, 0, r, c)), ["9", "18", "10"]);
+        wb.recalc().unwrap();
+        assert_eq!([(1, 2), (1, 3), (1, 4)].map(|(r, c)| shown(&wb, 0, r, c)), ["101", "202", "102"]);
     }
 
     /// Saved before F9, a manual workbook opens with the results it showed.

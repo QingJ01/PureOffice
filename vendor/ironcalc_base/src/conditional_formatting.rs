@@ -139,6 +139,7 @@ impl<'a> Model<'a> {
     pub fn evaluate_conditional_formatting(&mut self) {
         // pureoffice: what a rule reads is not read by the cell's formula.
         let noted = self.computed_ranges.take();
+        self.evaluation.is_rule = true;
         self.cf_cache.clear();
         let sheet_count = self.workbook.worksheets.len();
         for sheet_idx in 0..sheet_count {
@@ -157,6 +158,7 @@ impl<'a> Model<'a> {
             }
         }
         self.computed_ranges = noted;
+        self.evaluation.is_rule = false;
     }
 
     // -----------------------------------------------------------------------

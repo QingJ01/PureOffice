@@ -447,7 +447,15 @@ impl<'a> Model<'a> {
                         };
                     }
                     CalcResult::EmptyCell | CalcResult::EmptyArg => 0.0,
-                    CalcResult::Error { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                    // pureoffice: this was a panic. The same error as in `get_number`
+                    CalcResult::Lambda(_) => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "LAMBDA cannot be used as a number".to_string(),
+                        );
+                    }
+                    CalcResult::Error { .. } | CalcResult::Array(_) => {
                         unreachable!()
                     }
                 };

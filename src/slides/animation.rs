@@ -46,7 +46,7 @@ fn milliseconds(s:&str)->Option<u32> {s.trim().parse::<f64>().ok().filter(|v|v.i
 fn commit(p:&mut Presentation,undo:&mut Vec<Presentation>,redo:&mut Vec<Presentation>,slide:usize,effects:Vec<Animation>)->Result<bool,String> {
     let Some(s)=p.slides.get(slide) else {return Err("Missing slide".into());};
     s.animations.validate(&effects,&s.shapes)?;if effects==s.animations.effects {return Ok(false);}
-    let before=p.clone();let s=&mut p.slides[slide];s.animations.replace(effects,&s.shapes)?;s.dirty=true;
+    let before=p.clone();let s=&mut *p.slides[slide];s.animations.replace(effects,&s.shapes)?;s.dirty=true;
     Ok(super::table_history::record(before,p,undo,redo))
 }
 
@@ -202,7 +202,7 @@ mod tests {
     fn animation_fields_follow_history_and_reset_invalid_selection() {
         let mut p=Presentation::new();p.slides[0].shapes=vec![Shape::new(5,"Animated","rect",(0,0,914400,914400))];
         let mut before=Animation::new(5,Effect::Fly,false);before.direction=Direction::Right;before.duration_ms=500;before.delay_ms=250;
-        let slide=&mut p.slides[0];slide.animations.replace(vec![before.clone()],&slide.shapes).unwrap();
+        let slide=&mut *p.slides[0];slide.animations.replace(vec![before.clone()],&slide.shapes).unwrap();
         assert_eq!(field_values(&before),["0.5","0.25"]);
         let mut ui=Ui {owner:Some(0),owner_part:Some(p.slides[0].part.clone()),selected:Some(0),selected_model:Some(before.clone()),..Default::default()};
         let mut applied=before.clone();applied.duration_ms=1200;applied.delay_ms=750;applied.trigger=Trigger::AfterPrevious;applied.direction=Direction::Up;

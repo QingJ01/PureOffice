@@ -1,6 +1,6 @@
-use statrs::distribution::{Beta, Continuous, ContinuousCDF};
-
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -96,22 +96,12 @@ impl<'a> Model<'a> {
         let width = b - a;
         let t = (x - a) / width;
 
-        let dist = match Beta::new(alpha, beta_param) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Beta distribution".to_string(),
-                )
-            }
-        };
-
+        // pureoffice: statrs is wrong for a large alpha or beta
         let result = if cumulative {
-            dist.cdf(t)
+            tails::beta(Part::Lower, t, alpha, beta_param)
         } else {
             // general-interval beta pdf: f_X(x) = f_T(t) / (B - A), t=(x-A)/(B-A)
-            dist.pdf(t) / width
+            tails::beta(Part::Density, t, alpha, beta_param) / width
         };
 
         if result.is_nan() || result.is_infinite() {
@@ -188,18 +178,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match Beta::new(alpha, beta_param) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Beta distribution".to_string(),
-                )
-            }
-        };
-
-        let t = dist.inverse_cdf(p);
+        // pureoffice: the solver of statrs never returns for a large alpha or beta
+        let t = quantile::beta(p, alpha, beta_param);
         if t.is_nan() || t.is_infinite() {
             return CalcResult::new_error(
                 Error::NUM,

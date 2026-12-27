@@ -16,6 +16,9 @@ struct AnyViewState {
     paint_range: Range<PaintIndex>,
     cache_key: ViewCacheKey,
     accessed_entities: FxHashSet<EntityId>,
+    // pureoffice: a reused view stays findable by `debug_selector`.
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds: Vec<(String, Bounds<Pixels>)>,
 }
 
 #[derive(Default)]
@@ -23,6 +26,8 @@ struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
+    // pureoffice: see `AnyView::cached_for`.
+    state: u64,
 }
 
 impl<V: Render> Element for Entity<V> {
@@ -84,6 +89,7 @@ pub struct AnyView {
     entity: AnyEntity,
     render: fn(&AnyView, &mut Window, &mut App) -> AnyElement,
     cached_style: Option<Rc<StyleRefinement>>,
+    cached_state: u64,
 }
 
 impl<V: Render> From<Entity<V>> for AnyView {
@@ -92,6 +98,7 @@ impl<V: Render> From<Entity<V>> for AnyView {
             entity: value.into_any(),
             render: any_view::render::<V>,
             cached_style: None,
+            cached_state: 0,
         }
     }
 }
@@ -103,6 +110,15 @@ impl AnyView {
     pub fn cached(mut self, style: StyleRefinement) -> Self {
         self.cached_style = Some(style.into());
         self
+    }
+
+    // pureoffice: added.
+    /// Like [`Self::cached`], for a view that also shows things it is not notified about.
+    /// `state` stands for all of them: the view is rendered again when it differs from the
+    /// previous frame's.
+    pub fn cached_for(mut self, style: StyleRefinement, state: u64) -> Self {
+        self.cached_state = state;
+        self.cached(style)
     }
 
     /// Convert this to a weak handle.
@@ -122,6 +138,7 @@ impl AnyView {
                 entity,
                 render: self.render,
                 cached_style: self.cached_style,
+                cached_state: self.cached_state,
             }),
         }
     }
@@ -209,6 +226,7 @@ impl Element for AnyView {
                         && element_state.cache_key.bounds == bounds
                         && element_state.cache_key.content_mask == content_mask
                         && element_state.cache_key.text_style == text_style
+                        && element_state.cache_key.state == self.cached_state
                         && !window.dirty_views.contains(&self.entity_id())
                         && !window.refreshing
                     {
@@ -244,7 +262,10 @@ impl Element for AnyView {
                                 bounds,
                                 content_mask,
                                 text_style,
+                                state: self.cached_state,
                             },
+                            #[cfg(any(test, feature = "test-support"))]
+                            debug_bounds: Vec::new(),
                         },
                     )
                 },
@@ -274,10 +295,23 @@ impl Element for AnyView {
 
                         if let Some(element) = element {
                             let refreshing = mem::replace(&mut window.refreshing, true);
+                            #[cfg(any(test, feature = "test-support"))]
+                            let others = mem::take(&mut window.next_frame.debug_bounds);
                             element.paint(window, cx);
+                            #[cfg(any(test, feature = "test-support"))]
+                            {
+                                let own = mem::replace(&mut window.next_frame.debug_bounds, others);
+                                element_state.debug_bounds = own.clone().into_iter().collect();
+                                window.next_frame.debug_bounds.extend(own);
+                            }
                             window.refreshing = refreshing;
                         } else {
                             window.reuse_paint(element_state.paint_range.clone());
+                            #[cfg(any(test, feature = "test-support"))]
+                            window
+                                .next_frame
+                                .debug_bounds
+                                .extend(element_state.debug_bounds.iter().cloned());
                         }
 
                         let paint_end = window.paint_index();
@@ -323,6 +357,7 @@ impl AnyWeakView {
             entity,
             render: self.render,
             cached_style: None,
+            cached_state: 0,
         })
     }
 }

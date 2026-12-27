@@ -24,7 +24,9 @@
 
 ```
 src/office/   OfficeWindow：标签（Doc 句柄）、标题栏与命令搜索、首页、Backstage、状态栏
-  └─ handle.rs  DocHandle：每个组件的 Entity<V: DocView> 的对象安全句柄；open_doc 按 Family 建视图
+  ├─ handle.rs   DocHandle：每个组件的 Entity<V: DocView> 的对象安全句柄；`load` 读文件（任何线程），`show` 建视图（主线程）
+  ├─ opening.rs  在后台依次打开文件，慢的显示「正在打开」和取消
+  └─ strip.rs    标题栏、Ribbon、状态栏各是一个缓存的视图，显示的内容没变就沿用上一帧
 src/ribbon.rs 数据驱动 Ribbon（Tab → Group → Ctl → Cmd），经典/简化、按宽度收缩
 src/fluent.rs 外壳 token、组件主题色、Fluent 图标
 src/writer/   文字（分页）     ← crates/core：docx / doc / rtf / odt / DocxXML，pdf 导出
@@ -37,11 +39,17 @@ crates/opc/   OPC 包、sniff 格式识别、cfb_read 容错复合文档读取�
 src/spell/    拼写检查的波浪线、右键建议、拼写检查对话框 ← crates/spell：分词、内置词表、用户词典（macOS 先问 NSSpellChecker），见 docs/spell.md
 ```
 
-Writer 自身的修订跟踪在无 GPUI 的 `crates/core` 编辑内核中实现；目前只为正文段落和单个表格单元格的文字插入／删除建模，并保留插入／删除标记供审阅、撤销和重做。段落／跨段结构、多行结构粘贴、对象、格式及页眉页脚修改不建模，跟踪开启时由编辑入口拒绝并提示；这不是对所有外来修订类型的完整支持。DOCX 用 `w:trackRevisions` 和 `w:docVars` 中的 `PureOffice.RevisionAuthor` 保存本地设置，缺少该变量时使用本地默认作者；外来修订的作者不会覆盖本地设置。核心和格式往返有自动化覆盖；本批 macOS 原生主流程已验收，真实 IME composition、单行粘贴和外部办公软件互操作未测。
+Writer 自身的修订跟踪在无 GPUI 的 `crates/core` 编辑内核中实现；文字的插入／删除、回车和合并段落、粘贴或插入的多段文字、列表、表格、图片和分隔线，以及跨段、跨单元格的删除和替换都有记录，供审阅、撤销和重做。行内对象的修改不建模，跟踪开启时由编辑入口拒绝并提示；这不是对所有外来修订类型的完整支持。整段内容的修订在 `crates/core/src/editor/revise.rs`，删除在同一目录的 `erase.rs`：段落末尾（图片、分隔线和分页符则是它自己）是不是新的或已删除，记在 `Block::paragraph_mark`，整个表格看每一行的 `row_revisions`；**一次粘贴或一次删除里的文字、段落末尾和表格用同一个编号、作者和时间**，审阅时是一条，一起接受或拒绝。接受删除后，合并成的一段用最后一段的格式（和 Word 一样，不开修订时用第一段的）；单元格、高亮块、分栏之间不合并段落。改动这里以后，用 `FDL_FUZZ_SEEDS=2000 cargo test --release random_tracked` 多跑一些：它随机编辑后逐条或全部拒绝，结果必须和开始时一样，存成 docx 再打开也一样。DOCX 用 `w:trackRevisions` 和 `w:docVars` 中的 `PureOffice.RevisionAuthor` 保存本地设置，缺少该变量时使用本地默认作者；外来修订的作者不会覆盖本地设置。核心和格式往返有自动化覆盖；本批 macOS 原生主流程已验收，真实 IME composition、单行粘贴和外部办公软件互操作未测。
 
-打开文件：`DocOpen::family()` 用 `sniff` 判断组件 → `open_doc` → 视图自己的 `DocView::open` 按 `FileKind` 选读取器。保存：视图按目标扩展名选写出器；兼容模式（只能读入的格式）不绑定路径，保存时另存为新格式。
+打开文件：`opening.rs` 在后台线程上调用 `handle::load`：`DocOpen::family()` 用 `sniff` 判断组件，再由各组件的 `…File::read` 读完并解析；回到主线程后 `handle::show` 用结果建视图。**解析只写在 `read` 里**，`from_file` 不再读盘。几个文件按顺序打开；卡片上的「取消」只跳过正在读的这个，⌘W 连同排队的一起取消。保存：视图按目标扩展名选写出器；兼容模式（只能读入的格式）不绑定路径，保存时另存为新格式。
 
-文字／表格／演示的文件保存先经过 `src/compatibility.rs`：各引擎生成 GPUI-free 的 `opc::compatibility::Report`，已知损失须显式确认，阻止项不可绕过；取消不修改文件、路径或 dirty。等待期间拒绝重复保存，确认前重算报告，变化则重新询问，最后原子写入。报告只覆盖已识别的损失，不是完整保真保证。XLSM／PPTM 恢复包使用对应宏类型，恢复校验与表格读回按内容识别；成功恢复不绑定原路径，成功保存后才清理恢复记录。
+xlsx 的工作表 XML 几乎全是单元格，而筛选、打印、图表、批注等功能只读写单元格以外的部分（`crates/sheet/src/cells.rs`）。打开时，引擎读完后先把各表的单元格从 `Package` 里拿开（`Aside`），这些功能读完再放回；写法少见的表不拿开。保存时，引擎写出的行单独放在 `Rows` 里，`Workbook::package` 的各步骤看到的 `sheetData` 是空的，最后才放进去。**新增的保存步骤如果要读写单元格，先调用 `rows.put(pkg, part)`**，分级显示、单元格锁定和模拟运算表就是这样做的。测试版本里每次打开和保存都会再用完整的 XML 做一遍，两次结果必须相同。
+
+表格改动后只计算受影响的公式（`vendor/ironcalc_base` 的 `dependencies.rs`、`incremental.rs`），依赖从公式文字里的引用得出；数组、循环引用和增删行列等情形退回全部重算，见 vendor/PATCHES.md。F9 用 `evaluate_all()`。**新增每次都要重算的函数时，把它加进 `dependencies.rs` 的 `always_runs`。** 撤销历史（`crates/sheet/src/history.rs`）按每 1024 行一块保存，没变的块在各步之间共用。状态栏统计和查找由 `src/sheet/scans.rs` 在主线程上每次只做 4 ms，中间让出去画界面；`Workbook::content_key` 的数没变就不重算。
+
+演示的幻灯片放在 `Shared` 里（`crates/slides/src/shared.rs`），`Package` 的各个部件是 `Arc`：复制演示文稿只复制指针，第一次修改时才复制那一张，所以撤销历史、保存和自动备份的副本都很便宜。
+
+文字／表格／演示的文件保存先经过 `src/compatibility.rs`：各引擎生成 GPUI-free 的 `opc::compatibility::Report`，已知损失须显式确认，阻止项不可绕过；取消不修改文件、路径或 dirty。等待期间拒绝重复保存，确认前重算报告，变化则重新询问，最后原子写入。五个组件的写入都在后台进行（`src/saving.rs`）：主线程只用 `copy_to_save` 复制文档，写完才标为已保存；复制之后的修改仍算未保存，期间再次保存和另存为依次排队，关闭标签、窗口和退出等写盘结束。报告只覆盖已识别的损失，不是完整保真保证。XLSM／PPTM 恢复包使用对应宏类型，恢复校验与表格读回按内容识别；成功恢复不绑定原路径，成功保存后才清理恢复记录。
 
 XLS 值／公式读入由 `legacy.rs` 经 vendored calamine 完成，样式由 `xls_styles.rs` 补读；`xls_formula.rs` 将支持的公式编译为 BIFF8 token。整轴限定在 XLS 的 65536×256 边界；区域坐标和各轴相对标志分别归一化，跨表 token 通过 XTI 解析。calamine 的 BIFF8 补丁不替代 `swap_gt` 比较运算纠正，也不扩展多表跨度／外部工作簿。导出空值且有效样式索引为 0 的坐标时不发 BLANK，避免把默认字体差异扩散为整个使用矩形的显式格式；非默认单元格／行／列样式仍经过原格式路径。
 
@@ -123,11 +131,12 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 
 ## 撤销
 
-- 每一步是整篇 `Document` 的快照（`Snapshot`），存在 `VecDeque` 里。上限是 500 步，并且约 256MB；文档再长也至少保留 20 步。
+- 每一步是整篇 `Document` 的快照（`Snapshot`），存在 `VecDeque` 里。`Block` 是写时复制的 `Arc`（`model.rs`），没改的 block 在各步之间共用，一步只多占改动的部分。上限是 500 步，并且约 256MB；文档再长也至少保留 20 步。
+- 两个版本之间改了哪些 block，由 `changes.rs` 按指针比较得出，不读文字。**只在内容真的变化时才写 block**：给字段赋同样的值也会复制它，让它被当成改过。
 - 文档图标和折叠状态不进历史：撤销和重做时，`keep_outside_history` 保留它们当前的值。
 - `generation` 在每次改动（包括折叠）时递增。渲染缓存、目录、字数统计都靠它判断是否需要重算。
 
-快照方案简单可靠，代价是长文档每一步要复制整篇。百万字文档的历史实测中，输入同步帧处理 p50 为 5.06ms；这不包含屏幕呈现延迟，测试版本和口径见 README。
+长文档每一步仍要复制顶层 block 的指针，2 万段约 0.3 ms。各组件的实测数字和口径见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 渲染与虚拟化
 
@@ -136,6 +145,19 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 - `sync_items` 给每一行算一个 key，即 `hash_block`。它和上一帧的 key 比较，只 `splice` 前后缀之外变化的区间，所以只有变化的行重新测量高度。
 - `hash_block` 对文本只取长度。原因：列表每帧都会重新测量可见行，同长度的修改（比如对整段 ⌘B）最多让屏幕外某一行的缓存高度暂时过期。对文本本身做哈希，在百万字文档上每次按键要多花约 3ms。实测记录在 `render.rs` 的注释里。
 - 滚动条用 vendor GPUI 新增的 `ListState::estimated_scroll_metrics`：没量过的行按平均行高估算（见 vendor/PATCHES.md）。
+
+### 文字组件的分页
+
+- `src/writer/layout.rs` 只测量：每个顶层 block 得到一份 `Laid`（断行、高度、脚注等）。`flow.rs` 把它们放到页上，并记住每一页从哪里开始（`Start`）。
+- 每次改动后只测量改过的 block，从它所在的页开始重新放，直到某一页的起点和原来一样，后面的页原样保留。会影响更后面的变化（公式和脚注编号、目录高度、图片文件）先变成那些 block 自己的改动，再开始放。增删或移动分节符、改纸张、页边距和分栏时全部重新放。
+- 列表编号只看相邻的同级项（`layout::items`，和 `core::ordered_number`、各种导出格式一致）：连着的有序项依次加一，中间隔了别的 block 就重新从 1 数，要接着数就在 `seq` 里写明。编号列的宽度由同一列表里最宽的编号决定。改动后只改写这个列表后面各项的编号文字，位数变了才重新测量整个列表。表格单元格里的段落由 `layout::cell_paras` 展开（含嵌套项和编号），测量、屏幕和 PDF 都用它。单元格里的表格由 `lay_table`、`table_el`（屏幕）和 `paint_table`（PDF）递归处理，图片、图表、文本框和分隔线（`layout::is_box`）也在这里测量和绘制。
+- 表格从当前位置开始放，放不下的行到下一页（`Chunk.cuts` 是可以断开的位置，`Placed.part` 是这一页上的那一段）。放得进一页的行不拆开，合并的单元格不拆开行；比一页还高的行在两行文字之间断开。标题行在每一页重复，重复的部分（`Placed.again`）不能点击和选中。
+- 单元格里的点击、拖选、方向键、Tab 和多选单元格的命令在 `src/writer/cells.rs`。点击和拖选用画出来的行（`LineHit`）定位，竖排单元格每列一个、`down` 为真；拖到别的单元格才变成单元格选区（`cell_sel`），没有选中单元格时，单元格命令作用于光标所在的那一个。
+- 复制、剪切和粘贴在 `src/writer/clip.rs`。复制时同时放上纯文本、DocxXML 和 HTML；粘贴时依次取 DocxXML、HTML、RTF、图片、纯文本，纯文本不当作 Markdown。文档里的图片都放在应用数据目录的 `assets`（`media_root()`），不放进文档库；导出时两处都找（`store::own_file`），因为以前插入的图片在文档库里。
+- 引用和高亮块自己不占行。里面每一段记着外面的 `Frame`，`Page::frames`（正文）和 `layout::cell_frames`（单元格）据此算出每一页上竖线、底色和图标的位置，屏幕和 PDF 都用它。
+- docx 里没有框线的表格带 `table_style::PLAIN` 样式，显示、打印和保存时都不画线。分栏写成这样的单行表格；导入文档库时（`ImportOptions::columns`）读回分栏，在文字组件里仍是表格，因为页面排版还不能把分栏并排放。
+- 长文档分段排：打开时先排约 64 KB 文字，之后每帧花约 8 ms 排下一段，期间 `pages_stale` 为真。**要用到全部页的功能先调用 `all_pages`**（导出、打印、字数统计、交叉引用）。
+- `flow_tests.rs` 在随机编辑的每一步，把结果和从头排版逐页比较（`PURE_LAYOUT_SEEDS=0..2000` 可以加大次数）。
 
 ## 内存与缓存
 
@@ -153,13 +175,16 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 | `model.rs` | 文档模型，包括行内对象类型、`display_title` |
 | `docxml.rs` | DocxXML 解析与序列化；`to_inline` 构造行内对象 |
 | `store.rs` | 文档库读写、索引恢复、回收站、设置；`image_path` |
-| `paste.rs` | HTML / Markdown → block（粘贴和导入共用） |
+| `changes.rs` | 两个版本的 block 列表之间的差异；按 block 缓存算出来的东西（`PerBlock`） |
+| `paste.rs` | HTML / Markdown → block（粘贴和导入共用）。`html_to_blocks` 只留笔记能显示的格式，`html_to_rich` 留下字体、字号、颜色、缩进等全部格式（文字组件） |
+| `clip.rs` | 复制的内容 → 给别的应用的纯文本和 HTML |
 | `markdown.rs` | 导出 Markdown |
 | `lang.rs` | 代码语言表 |
 | `palette.rs` | 文字色、背景色、高亮块色板（RGBA，不依赖 GPUI；`theme.rs` 转成 GPUI 颜色） |
 | `time.rs` | 日期换算、本地时区、当前时间 |
 | `editor/core.rs` | 编辑内核 |
 | `editor/table_ops.rs` | 表格操作和单元格选区（`CellSel`） |
+| `editor/clip.rs` | 文字组件的复制（`copied`）和粘贴（`paste_doc`、`paste_lines`）：选中的那部分文档树、批注、样式和编号 |
 | `editor/fuzz_tests.rs` | 随机编辑 fuzzer |
 
 应用顶层（`src/`）：
@@ -170,7 +195,7 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 | `guides.rs` | 文档库是空的时放入内置的「开始指南」（只放一次） |
 | `app.rs` | `Workspace`：两栏窗口、打开 / 新建 / 保存 / 删除、保存状态、提醒调度 |
 | `html.rs` / `printing.rs` / `transfer.rs` | 导出 HTML / PDF、打印、导入导出的界面 |
-| `clipboard.rs` | 系统剪贴板的 HTML 读取，以及脚本模式的模拟剪贴板 |
+| `clipboard.rs` | 剪贴板（`Clip`：纯文本、自己的 DocxXML、HTML、RTF、图片）的读写，以及脚本模式的模拟剪贴板 |
 | `sidebar.rs` / `tree.rs` | 左栏与文档树（子文档、移动到） |
 | `home.rs` / `trash.rs` | 主页、回收站 |
 | `search.rs` | 搜索弹窗、高级搜索 |
@@ -188,6 +213,7 @@ Core 的不变量由 `crates/core/src/editor/fuzz_tests.rs` 在每一步随机�
 | `view.rs` | `Editor` 实体：状态、键鼠处理、`changed()` |
 | `keymap.rs` / `menus.rs` | 快捷键绑定、斜杠菜单和转换菜单的数据 |
 | `render.rs` / `text.rs` | 页面渲染、富文本元素 |
+| `field.rs` | 多行输入框（Markdown 源码）的排版：逐行保存，只重排改动的行 |
 | `overlays.rs` | 手柄、斜杠 / + 菜单、块菜单、浮动工具栏 |
 | `drag.rs` / `gap.rs` | 拖动 block、点击 block 间隙 |
 | `table.rs` / `grid.rs` | 表格（界面部分；操作在 core 的 `table_ops.rs`）、分栏 |

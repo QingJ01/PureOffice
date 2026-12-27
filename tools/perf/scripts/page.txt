@@ -1,0 +1,8 @@
+# 文字、Markdown：在正文里输入，再滚动
+resize 1280 800
+wait 1500
+click 640 420
+wait 300
+bench 15 type x
+wait 300
+bench 15 wheel 640 500 40

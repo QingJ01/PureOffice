@@ -4,32 +4,46 @@
 use super::WriterView;
 use super::dialogs::{FormSpec, FormValues, Row};
 use super::layout;
-use crate::model::{BlockId, BlockKind, Document};
+use crate::model::{BlockId, BlockKind};
 use crate::settings::tr;
 use gpui::*;
 use pureoffice_core::index::{self, IndexLine};
 
-/// Every entry with the page its marked text starts on (inside a table or
-/// another block laid out whole, that block's page).
-pub fn index_lines(doc: &Document, pages: &layout::Pages) -> Vec<IndexLine> {
-    let entries = index::entries(doc);
-    if entries.is_empty() { return vec![]; }
-    // Each part of a block with its page and the offset its lines start at.
-    let mut parts: std::collections::HashMap<BlockId, Vec<(usize, usize)>> = Default::default();
-    for (page_ix, page) in pages.pages.iter().enumerate() {
-        for band in &page.bands { for placed in &band.placements { parts.entry(placed.id).or_default().push((page_ix + 1, placed.lines.first().map_or(0, |l| l.start))); } }
+/// Every entry with the page its marked text starts on (inside a block laid
+/// out whole, that block's page).
+pub fn index_lines(pages: &layout::Pages) -> Vec<IndexLine> {
+    let mut lines = vec![];
+    for (top, b) in pages.with_entries() {
+        // Each part of a block with its page and the offset its lines start at, or what it has of a table.
+        type Part = (usize, usize, Option<layout::TablePart>);
+        let mut parts: std::collections::HashMap<BlockId, Vec<Part>> = Default::default();
+        for page_ix in pages.with_top(top, b.id) {
+            for band in &pages.pages[page_ix].bands { for placed in band.placements.iter().filter(|p| !p.again) { parts.entry(placed.id).or_default().push((page_ix + 1, placed.lines.first().map_or(0, |l| l.start), placed.part)); } }
+        }
+        // What each block is in, and in which cell of it.
+        type Parent<'a> = std::collections::HashMap<BlockId, (BlockId, Option<(&'a crate::model::Table, usize, usize)>)>;
+        let mut parent: Parent = Default::default();
+        fn walk<'a>(b: &'a crate::model::Block, parent: &mut Parent<'a>) {
+            for c in &b.children { parent.insert(c.id, (b.id, None)); walk(c, parent); }
+            let BlockKind::Table(t) = &b.kind else { return };
+            for (r, row) in t.rows.iter().enumerate() { for (c, cell) in row.iter().enumerate() { for inner in &cell.blocks { parent.insert(inner.id, (b.id, Some((t, r, c)))); walk(inner, parent); } } }
+        }
+        walk(b, &mut parent);
+        let page_of = |mut id: BlockId, at: usize| {
+            // How far down the table around it is, whose rows can be on several pages.
+            let (mut y, mut line) = (0., at);
+            loop {
+                if let Some(own) = parts.get(&id) { return own.iter().rev().find(|p| p.2.map_or(p.1 <= line, |t| t.at(y).is_some())).unwrap_or(&own[0]).0; }
+                let Some(&(outer, cell)) = parent.get(&id) else { return 0 };
+                if let Some((t, r, c)) = cell { y += super::render::table_row_top(t, r, pages.table_rows.get(&outer)) + pages.in_cell(outer, t, (r, c), id, line); }
+                (id, line) = (outer, 0);
+            }
+        };
+        let mut entries = vec![];
+        index::entries_in(b, &mut entries);
+        lines.extend(entries.into_iter().map(|(e, id, at)| (e, page_of(id, at))));
     }
-    let mut parent: std::collections::HashMap<BlockId, BlockId> = Default::default();
-    fn walk(b: &crate::model::Block, parent: &mut std::collections::HashMap<BlockId, BlockId>) {
-        let cells = if let BlockKind::Table(tb) = &b.kind { Some(tb.rows.iter().flatten().flat_map(|c| c.blocks.iter())) } else { None };
-        for c in b.children.iter().chain(cells.into_iter().flatten()) { parent.insert(c.id, b.id); walk(c, parent); }
-    }
-    for b in &doc.blocks { walk(b, &mut parent); }
-    let page_of = |id: BlockId, at: usize| {
-        if let Some(own) = parts.get(&id) { return own.iter().rev().find(|p| p.1 <= at).unwrap_or(&own[0]).0; }
-        std::iter::successors(parent.get(&id), |b| parent.get(b)).find_map(|b| parts.get(b)).map_or(0, |p| p[0].0)
-    };
-    index::build(entries.into_iter().map(|(e, id, at)| (e, page_of(id, at))))
+    index::build(lines)
 }
 
 /// The lines in reading order per column: column-major, `per` lines each.
@@ -132,11 +146,25 @@ mod tests {
         let (first, second) = (of(doc.blocks[0].id), of(doc.blocks[3].children[0].id));
         assert!(first.len() > 1 && second.len() > 1, "{first:?} {second:?}");
         let (a, b) = (*first.last().unwrap(), *second.last().unwrap());
-        let lines = super::index_lines(&doc, &pages);
+        let lines = super::index_lines(&pages);
         let page = |e: &str| lines.iter().find(|l| l.text == e).unwrap().pages.clone();
         assert_eq!(page("甲"), [first[0], a, second[0], b]);
         assert_eq!(page("乙"), [a, b]);
         assert_eq!((page("丙"), page("丁")), (of(doc.blocks[1].id), of(doc.blocks[3].children[1].id)));
+
+        // In a table over several pages: the page of the row, or of the line in a long cell.
+        let mut table = pureoffice_core::legacy::table_block((0..90).map(|r| vec![format!("{r}")]).collect());
+        let BlockKind::Table(t) = &mut table.kind else { unreachable!() };
+        t.header_rows = 1;
+        mark(&mut t.rows[0][0].blocks[0], 0..1, "头");
+        mark(&mut t.rows[80][0].blocks[0], 0..1, "行");
+        t.rows[85][0].blocks = (0..80).map(|i| Block::text(&format!("{i}"))).collect();
+        mark(&mut t.rows[85][0].blocks[70], 0..1, "段");
+        let doc = Document { blocks: vec![table], ..Default::default() };
+        let pages = super::layout::paginate(&doc, &crate::page::PageSetup::default(), &mut |b, s, w| super::layout::para_lines(&b.text.text, s, w));
+        let lines = super::index_lines(&pages);
+        let page = |e: &str| lines.iter().find(|l| l.text == e).unwrap().pages.clone();
+        assert!(page("头") == [1] && page("行")[0] > 1 && page("段")[0] > page("行")[0] && page("段")[0] <= pages.len(), "{lines:?}");
     }
 
     fn run(v: &mut WriterView, window: &mut Window, cx: &mut Context<WriterView>) {

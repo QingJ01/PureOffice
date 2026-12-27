@@ -8,13 +8,15 @@
 
 mod comment; // M2-comment (writer-dialogs): 批注 rail + 题注 wiring
 mod review;
+mod facts;
 pub mod dialogs;
-mod docview;
+pub(crate) mod docview;
 mod format;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
 mod hf;
 pub mod notes; // task-30: 脚注/尾注 markers + page rail
+pub mod flow;
 pub mod layout;
 pub mod pdf;
 pub mod render;
@@ -35,11 +37,15 @@ mod merge_ui;
 mod compare_ui;
 mod index_ui;
 mod autocorrect_ui;
+mod numbering;
+mod cells;
+mod clip;
 mod cjk_ui;
 mod spell;
 
 use crate::editor::core::{Core, EditKind, Pos, ReviewTarget, Selection};
 use crate::editor::table_ops::{CellSel, CellSelKind};
+use cells::Arrow;
 use crate::model::{BlockId, BlockKind, ColorName, Document};
 use crate::page::PageSetup;
 use crate::theme::{self, Theme};
@@ -68,6 +74,11 @@ actions!(
         Copy,
         Cut,
         Paste,
+        PastePlain,
+        InsertLink,
+        AlignLeft,
+        AlignCenter,
+        AlignRight,
         Bold,
         Italic,
         Underline,
@@ -116,6 +127,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", Copy, Some("Writer")),
         KeyBinding::new("cmd-x", Cut, Some("Writer")),
         KeyBinding::new("cmd-v", Paste, Some("Writer")),
+        KeyBinding::new("cmd-shift-v", PastePlain, Some("Writer")),
+        KeyBinding::new("cmd-k", InsertLink, Some("Writer")),
+        KeyBinding::new("cmd-shift-l", AlignLeft, Some("Writer")),
+        KeyBinding::new("cmd-shift-e", AlignCenter, Some("Writer")),
+        KeyBinding::new("cmd-shift-r", AlignRight, Some("Writer")),
         KeyBinding::new("cmd-b", Bold, Some("Writer")),
         KeyBinding::new("cmd-i", Italic, Some("Writer")),
         KeyBinding::new("cmd-u", Underline, Some("Writer")),
@@ -211,6 +227,12 @@ pub enum ImageOp {
     Wrap(Option<crate::model::ImageWrap>),
 }
 
+/// How much text of a document that is being opened is laid out before it is
+/// shown (documents of some twenty pages at once), and for how long the next
+/// parts keep a frame.
+const FIRST_PART: usize = 1 << 16;
+const PART_MS: f32 = 8.;
+
 pub struct WriterView {
     pub core: Core,
     pub pages: layout::Pages,
@@ -225,7 +247,7 @@ pub struct WriterView {
     /// The file a 兼容模式 document came from (.doc, .odt …): its name and
     /// format until it is saved as .docx.
     pub origin: Option<PathBuf>,
-    pub source_package: Option<pureoffice_opc::Package>,
+    pub source_package: Option<std::sync::Arc<pureoffice_opc::Package>>,
     pub notice: Option<SharedString>,
     /// Whether `notice` came from the last save attempt, so a later successful
     /// save may clear it without erasing unrelated warnings.
@@ -236,18 +258,18 @@ pub struct WriterView {
     zoom_used: Cell<f32>,
     /// Every painted line this frame's positions came from (filled in paint).
     pub line_hits: Rc<RefCell<Vec<render::LineHit>>>,
-    /// Document order of every text block, for selection ranges.
-    unit_ix: RefCell<std::collections::HashMap<BlockId, usize>>,
+    facts: RefCell<facts::Facts>,
     /// A selection drag is in progress.
     dragging: bool,
-    /// The document changed since `pages` was computed.
+    /// The document changed since `pages` was computed, or they are only its first ones yet.
     pub(super) pages_stale: bool,
+    /// The document is being opened: how much of it the next part to lay out takes.
+    opening: Option<usize>,
     /// The modal-dialog host, painted above the Ribbon and the pages.
     pub dialogs: Entity<dialogs::Dialogs>,
     /// Unsaved edits (the shell's tab dot and quit prompt read this).
     pub(crate) dirty_flag: Cell<bool>,
-    save_pending: bool,
-    save_fingerprint: Option<crate::save_conflict::FileFingerprint>,
+    saver: crate::saving::Saver,
     /// Keeps the `DialogEvent` subscription alive.
     dialog_sub: Option<Subscription>,
     /// True inside `office::OfficeWindow`: the shell owns the tab strip, so the
@@ -270,6 +292,7 @@ pub struct WriterView {
     cell_snapshot: Vec<render::CellHit>,
     /// 目录窗格 (M6): the left navigation pane listing headings.
     pub nav_open: bool,
+    nav_scroll: ScrollHandle,
     /// 样式窗格 (开始 › 样式): the right-hand list of styles.
     pub styles_open: bool,
     /// 标尺 (视图 › 标尺) over the page area.
@@ -307,18 +330,24 @@ pub struct WriterView {
     img_snapshot: Vec<images::ImgHit>,
     /// Table bar colour popover: (borders?) — an open swatch panel.
     cell_palette: Option<bool>,
+    /// The last press was on text or in a cell: what it selected takes the 格式刷.
+    pressed: bool,
     /// The table under the pointer (or with a cell selection): its floating bar.
     hover_table: Option<BlockId>,
-    /// The cell under the pointer: palette ops seed a selection from it.
+    /// The cell under the pointer: the commands on cells take it if the caret is elsewhere.
     hover_cell: Option<(usize, usize)>,
     /// 页眉/页脚 in-place edit (M5): which band of which page.
     pub(crate) hf_edit: Option<HfEdit>,
+    /// Which document on the clipboard was copied here (a hash of it).
+    copied: Option<u64>,
+    /// Web pictures asked for.
+    fetched: std::collections::HashSet<String>,
     /// An open 表格 context menu: where, which table and cell.
     table_menu: Option<(Point<Pixels>, BlockId, usize, usize)>,
-    /// Dragging across cells (M4).
-    cell_drag: bool,
     /// Dragging a column edge: (table, column, last pointer x).
     col_drag: Option<(BlockId, usize, Pixels)>,
+    /// The caret is here at the end of a line that wraps, and not where the next one begins.
+    line_end: Option<Pos>,
     /// ↓/↑ keep this x (the "goal column") across lines.
     goal_x: Option<Pixels>,
     /// The caret moved: bring it into the viewport on the next frame.
@@ -339,11 +368,8 @@ pub struct WriterView {
     /// task-35: set while a text box's body dialog is open — `EditComment`
     /// then writes `set_textbox_body` for this id.
     pub(crate) textbox_edit: Option<crate::model::BlockId>,
-    /// First `katexEqnNo` per block, from the last `repaginate` — paint gives
-    /// every equation the number measuring counted out.
-    pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
-    /// task-30: first footnote number per block (`notes::note_numbers`).
-    pub(crate) note_nos: rustc_hash::FxHashMap<BlockId, u32>,
+    /// 字数, and the `Core::generation` it was counted at.
+    words: Cell<Option<(u64, usize)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,12 +404,43 @@ impl WriterView {
 
     /// Re-flow with the real text shaping (line breaks and painted widths
     /// must agree, so both go through `shape_lines`).
-    pub(super) fn repaginate(&mut self, window: &mut Window) {
+    pub(super) fn repaginate(&mut self, window: &mut Window) { self.lay_out(usize::MAX, window) }
+
+    /// The pages as they are in the end, for what needs all of them.
+    pub(super) fn all_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) { if self.pages_stale || self.pages.pages.is_empty() { self.repaginate(window); cx.notify(); } }
+
+    /// The next part of a document that is being opened, as far as the caret's
+    /// page and the one after it at least.
+    pub(super) fn lay_out_part(&mut self, window: &mut Window) {
+        let Some(mut amount) = self.opening else { return self.repaginate(window) };
+        let (start, mut done) = (std::time::Instant::now(), 0);
+        loop {
+            self.lay_out(flow::part(&self.core.doc.blocks, self.pages.laid().min(self.core.doc.blocks.len()), amount), window);
+            done += amount;
+            if self.opening.is_none() { return }
+            if self.core.top_of(self.core.sel.head.block).is_none_or(|top| self.pages.settled(top)) { break }
+            amount *= 2;
+        }
+        // The next one is to take as long as a frame has to spare.
+        let next = done as f32 * PART_MS / (start.elapsed().as_secs_f32() * 1000.).max(0.1);
+        self.opening = Some((next as usize).clamp(done / 4, done * 4).max(1 << 12));
+    }
+
+    /// The largest sheet of the document, laid out or not.
+    pub(super) fn largest_page(&self) -> (f32, f32) {
+        let later = if self.opening.is_some() { &self.core.doc.blocks[self.pages.laid().min(self.core.doc.blocks.len())..] } else { &[] };
+        let later = later.iter().filter_map(|b| if let crate::model::BlockKind::Section { setup, .. } = &b.kind { Some(setup.size_px()) } else { None });
+        self.pages.pages.iter().map(|p| p.setup.size_px()).chain(later).fold(self.page_setup().size_px(), |a, b| (a.0.max(b.0), a.1.max(b.1)))
+    }
+
+    fn lay_out(&mut self, upto: usize, window: &mut Window) {
         let pending=self.core.pending_marks.clone();let caret=self.core.sel.head.block;
-        let setup = self.page_setup();
-        let pages = {
-            let eq_nos=equations::eq_numbers(&self.core.doc);
-            layout::paginate(&self.core.doc, setup, &mut |b, style, width| {
+        let waiting = pending.as_ref().filter(|_| self.core.text_of(caret).is_some_and(|t| t.is_empty())).and_then(|_| self.core.top_of(caret));
+        let mut pages = std::mem::take(&mut self.pages);
+        let (body, mono, bold) = crate::editor::text::faces();
+        let news = pages.look(&self.core.doc, upto, self.core.page_state().shared(), (body, mono, bold, crate::settings::english()), waiting, &equations::number);
+        let eq_nos = pages.eq_nos.clone();
+        let headings = pages.place(news, &mut |b, style, width| {
                 let mut eqno=eq_nos.get(&b.id).copied().unwrap_or(0);
                 let spec = render::spec_for(style, 1.);
                 if b.text.text.is_empty() {
@@ -428,35 +485,12 @@ impl WriterView {
                     out.push(layout::Line { start: 0, end: b.text.text.len(), h: 0. });
                 }
                 out
-            })
-        };
+        });
         self.pages = pages;
-        self.pages_stale = false;
-        self.eq_nos = equations::eq_numbers(&self.core.doc);
-        self.note_nos = notes::note_numbers(&self.core.doc);
-        self.toc = self.collect_toc();
-        self.index = self.collect_index();
-    }
-
-    fn collect_index(&self) -> Vec<pureoffice_core::index::IndexLine> { index_ui::index_lines(&self.core.doc, &self.pages) }
-
-    /// Headings in document order with the page they land on.
-    fn collect_toc(&self) -> Vec<TocEntry> {
-        let mut out = vec![];
-        for (page_ix, page) in self.pages.pages.iter().enumerate() {
-            for band in &page.bands {
-                for placed in &band.placements {
-                    if placed.continued {
-                        continue;
-                    }
-                    let Some(block) = render::find_block(&self.core.doc, placed.id) else { continue };
-                    if let crate::model::BlockKind::Heading { level, .. } = block.kind {
-                        out.push(TocEntry { level, text: block.text.plain_text(), page: page_ix + 1 });
-                    }
-                }
-            }
-        }
-        out
+        self.pages_stale = upto < self.core.doc.blocks.len();
+        if !self.pages_stale { self.opening = None; }
+        if headings { self.toc = self.pages.headings().map(|(b, page)| TocEntry { level: if let crate::model::BlockKind::Heading { level, .. } = b.kind { level } else { 1 }, text: b.text.plain_text(), page: page + 1 }).collect(); }
+        self.index = index_ui::index_lines(&self.pages);
     }
 
     // ------------------------------------------------------------- 表格 (M4)
@@ -475,20 +509,6 @@ impl WriterView {
     fn cell_at(&self, point: Point<Pixels>) -> Option<render::CellHit> {
         let hits = self.cell_hits.borrow();
         hits.iter().find(|h| h.bounds.contains(&point)).cloned()
-    }
-
-    fn on_table_click(&mut self, cell: &render::CellHit, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        // Column edge (right border) starts a width drag instead.
-        if !cell.last_col && (cell.bounds.right() - ev.position.x).abs() <= px(4.) {
-            self.col_drag = Some((cell.table, cell.col, ev.position.x));
-            return;
-        }
-        self.core.block_sel = None;
-        self.core.caret_in_cell(cell.table, cell.row, cell.col);
-        self.core.cell_sel = Some(CellSel { table: cell.table, anchor: (cell.row, cell.col), head: (cell.row, cell.col), kind: CellSelKind::Range });
-        self.cell_drag = true;
-        self.goal_x = None;
-        cx.notify();
     }
 
     fn on_table_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -514,21 +534,22 @@ impl WriterView {
                 self.col_drag = Some((table, col, ev.position.x));
                 self.changed(cx);
             }
-            return;
-        }
-        if self.cell_drag
-            && let Some(cell) = self.cell_at(ev.position)
-            && let Some(sel) = self.core.cell_sel.as_mut()
-            && sel.table == cell.table
-        {
-            sel.head = (cell.row, cell.col);
-            cx.notify();
         }
     }
 
     pub fn open_table_menu(&mut self, at: Point<Pixels>, cell: &render::CellHit, cx: &mut Context<Self>) {
-        self.core.cell_sel = Some(CellSel { table: cell.table, anchor: (cell.row, cell.col), head: (cell.row, cell.col), kind: CellSelKind::Range });
-        self.core.caret_in_cell(cell.table, cell.row, cell.col);
+        // It is about the cells or the text it opens on, else the paragraph there.
+        let on_cells = self.cell_selection(cell.table).is_some_and(|(r0, c0, r1, c1)| (r0..=r1).contains(&cell.row) && (c0..=c1).contains(&cell.col));
+        if !on_cells {
+            self.core.cell_sel = None;
+            self.core.block_sel = None;
+            match self.cell_pos(cell, at) {
+                Some(pos) if self.selected_at(pos) => {}
+                Some(pos) => self.core.sel = Selection::caret(pos),
+                None => self.core.caret_in_cell(cell.table, cell.row, cell.col),
+            }
+        }
+        self.goal_x = None;
         self.table_menu = Some((at, cell.table, cell.row, cell.col));
         cx.notify();
     }
@@ -576,17 +597,6 @@ impl WriterView {
         self.core.cell_sel.map(|s| s.table).or(self.hover_table)
     }
 
-    /// No cell selection yet? Seed one at the hovered cell (or the table's
-    /// first cell) so style commands have a target.
-    fn table_seed_sel(&mut self) {
-        if self.core.cell_sel.is_some() {
-            return;
-        }
-        let Some(table) = self.hover_table else { return };
-        let (r, c) = self.hover_cell.unwrap_or((0, 0));
-        self.core.select_cells(CellSel { table, anchor: (r, c), head: (r, c), kind: CellSelKind::Range });
-    }
-
     /// A structure edit from the bar: at the caret, or where the pointer last
     /// was in the bar's table when the caret is somewhere else.
     fn bar_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
@@ -613,6 +623,7 @@ impl WriterView {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.table_seed_sel();
         self.core.table_set_valign(v);
+        self.drop_lone_cell();
         self.changed(cx);
     }
 
@@ -630,6 +641,7 @@ impl WriterView {
             Some(true) => self.core.table_set_border(v),
             _ => self.core.table_set_bg(v),
         }
+        self.drop_lone_cell();
         self.changed(cx);
     }
 
@@ -754,31 +766,30 @@ impl WriterView {
 
     /// 行/列 insertion and deletion at the caret (⌥⌘ shortcuts + context menu).
     pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
+        self.table_menu = None;
         let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
-        if self.core.table(table).is_some_and(|table| table.has_pending_revisions()) {
+        // (All of a table can go whatever waits in it, or the reason is told.)
+        if op != TableOp::DeleteTable && self.core.table(table).is_some_and(|table| table.has_pending_revisions()) {
             self.core.reject_track_edit(crate::editor::core::TrackEditError::PendingRowRevisions);
             self.show_track_error(cx); return;
         }
-        if !matches!(op, TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::DeleteRow | TableOp::InsertColRight | TableOp::InsertColLeft | TableOp::DeleteCol)
+        if !matches!(op, TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::DeleteRow | TableOp::InsertColRight | TableOp::InsertColLeft | TableOp::DeleteCol | TableOp::DeleteTable)
             && self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         match op {
-            TableOp::InsertRowBelow => self.core.table_insert(table, false, r + 1),
-            TableOp::InsertRowAbove => self.core.table_insert(table, false, r),
-            TableOp::InsertColRight => self.core.table_insert(table, true, c + 1),
-            TableOp::InsertColLeft => self.core.table_insert(table, true, c),
-            TableOp::DeleteRow => self.core.table_delete_row(table, r),
-            TableOp::DeleteCol => {
-                self.core.cell_sel = Some(CellSel { table, anchor: (0, c), head: (0, c), kind: CellSelKind::Cols });
-                self.core.table_delete_selected();
-            }
+            TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::InsertColRight | TableOp::InsertColLeft | TableOp::DeleteRow | TableOp::DeleteCol => self.table_lines_op(op, (table, r, c)),
             TableOp::Merge => self.core.table_merge(),
-            TableOp::Split => self.core.table_unmerge(),
+            TableOp::Split => {
+                self.table_seed_sel();
+                self.core.table_unmerge();
+                self.drop_lone_cell();
+            }
             TableOp::Distribute => self.core.table_distribute(table),
             TableOp::DeleteTable => {
                 let t = self.core.table(table);
                 let (rows, cols) = t.map_or((0, 0), |t| (t.rows.len(), t.ncols()));
                 self.core.cell_sel = Some(CellSel { table, anchor: (0, 0), head: (rows.saturating_sub(1), cols.saturating_sub(1)), kind: CellSelKind::Rows });
                 self.core.table_delete_selected();
+                self.core.cell_sel = None;
             }
         }
         self.changed(cx);
@@ -786,8 +797,8 @@ impl WriterView {
 
     /// 表格 shows in the Ribbon 插入 tab.
     pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        self.core.checkpoint(EditKind::Other);
+        // One in a cell can't be told from cells put over it.
+        if self.core.cell_of(self.core.sel.head.block).is_some() && self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None; cols.max(1)],
             col_widths: vec![100.; cols.max(1)],
             col_aligns: vec![],
@@ -796,9 +807,19 @@ impl WriterView {
             rows: (0..rows.max(1)).map(|_| (0..cols.max(1)).map(|_| crate::model::TableCell::empty()).collect()).collect(),
             row_revisions: vec![None; rows.max(1)],
         };
-        self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Table(table), crate::model::RichText::default())]);
+        let table = crate::model::Block::new(crate::model::BlockKind::Table(table), crate::model::RichText::default());
+        if self.core.doc.tracking.enabled { return self.put_tracked(table, cx) }
+        self.core.checkpoint(EditKind::Other);
+        self.core.insert_blocks(vec![table]);
         self.core.dirty = false;
         self.changed(cx);
+    }
+
+    /// A picture, a table or a line put in under 修订: an insertion of its own.
+    fn put_tracked(&mut self, b: crate::model::Block, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
+        self.core.put_tracked(vec![b]);
+        self.pasted(cx);
     }
 
     // ------------------------------------------------------------- 查找
@@ -859,9 +880,8 @@ impl WriterView {
         }
     }
 
-    /// All matches of `query` in document order: (block, start, end) bytes.
     fn rescan(&mut self, query: &str, case_sensitive: bool, cx: &mut Context<Self>) {
-        self.find_matches = self.matching_ranges(query, case_sensitive);
+        self.find_matches = self.facts.get_mut().find(&self.core, query, case_sensitive);
         self.find_ix = 0;
         if self.find_matches.is_empty() {
             self.report_matches(cx);
@@ -875,7 +895,7 @@ impl WriterView {
         let (query, case_sensitive) = bar.read(cx).search(cx);
         let previous_ix = self.find_ix;
         let previous_match = self.find_matches.get(previous_ix).copied();
-        self.find_matches = self.matching_ranges(&query, case_sensitive);
+        self.find_matches = self.facts.get_mut().find(&self.core, &query, case_sensitive);
         self.find_ix = if self.find_matches.is_empty() {
             0
         } else {
@@ -883,37 +903,6 @@ impl WriterView {
                 .unwrap_or_else(|| previous_ix.min(self.find_matches.len() - 1))
         };
         self.report_matches(cx);
-    }
-
-    fn matching_ranges(&self, query: &str, case_sensitive: bool) -> Vec<(BlockId, usize, usize)> {
-        let mut matches = Vec::new();
-        if !query.is_empty() {
-            let needle = if case_sensitive { query.to_string() } else { query.to_lowercase() };
-            for unit in self.core.units() {
-                if !unit.text || unit.id == crate::editor::core::TITLE {
-                    continue;
-                }
-                let Some(text) = self.core.text_of(unit.id) else { continue };
-                let hay = if case_sensitive { text.text.clone() } else { text.text.to_lowercase() };
-                let mut from = 0usize;
-                while let Some(at) = hay[from..].find(&needle) {
-                    let start = from + at;
-                    let end = start + needle.len();
-                    if end > text.text.len() {
-                        break;
-                    }
-                    let deleted = text.spans().any(|(range, marks)| {
-                        range.start < end && start < range.end
-                            && marks.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del)
-                    });
-                    if !deleted {
-                        matches.push((unit.id, start, end));
-                    }
-                    from = end.max(start + 1);
-                }
-            }
-        }
-        matches
     }
 
     fn report_matches(&self, cx: &mut Context<Self>) {
@@ -981,7 +970,7 @@ impl WriterView {
     }
 
     fn page_stack_top(&self, page: usize, zoom: f32) -> f32 {
-        22. + self.pages.pages.iter().take(page).map(|p| p.setup.size_px().1 * zoom + render::PAGE_GAP).sum::<f32>()
+        render::STACK_PAD + self.pages.pages.iter().take(page).map(|p| p.setup.size_px().1 * zoom + render::PAGE_GAP).sum::<f32>()
     }
 
     fn page_at_scroll_offset(&self, y: f32, zoom: f32) -> usize {
@@ -996,12 +985,32 @@ impl WriterView {
         self.pages.len().saturating_sub(1)
     }
 
-    fn flat_lines(&self) -> Vec<(BlockId, usize, usize)> {
+    #[cfg(test)]
+    fn flat_lines(&self) -> Vec<(BlockId, usize, usize)> { self.lines_on(0..self.pages.len(), &mut Some(vec![])) }
+
+    /// The lines of text on the pages the caret's paragraph is on, and on the nearest ones with
+    /// any before and after.
+    /// A selection that did not begin in a table goes over it: `extend` leaves its lines out then.
+    fn lines_near(&self, extend: bool) -> Vec<(BlockId, usize, usize)> {
+        let pages = comment::pages_with(&self.core, &self.pages, self.core.sel.head.block);
+        let mut tables = (!extend || self.core.is_in_table(self.core.sel.anchor.block)).then(Vec::new);
+        let mut out = (0..pages.start).rev().map(|i| self.lines_on(i..i + 1, &mut tables)).find(|l| !l.is_empty()).unwrap_or_default();
+        out.extend(self.lines_on(pages.clone(), &mut tables));
+        out.extend((pages.end..self.pages.len()).map(|i| self.lines_on(i..i + 1, &mut tables)).find(|l| !l.is_empty()).unwrap_or_default());
+        out
+    }
+
+    /// With all lines of the tables that are not in `tables` yet, if there is one.
+    fn lines_on(&self, pages: std::ops::Range<usize>, tables: &mut Option<Vec<BlockId>>) -> Vec<(BlockId, usize, usize)> {
         let mut out = vec![];
-        for page in &self.pages.pages {
+        for page in &self.pages.pages[pages] {
             for band in &page.bands {
                 // A 目录's lines are entries, not text.
-                for placed in band.placements.iter().filter(|p| !p.atomic) {
+                for placed in &band.placements {
+                    if placed.atomic {
+                        if let Some(seen) = tables && !seen.contains(&placed.id) && let Some(t) = self.core.table(placed.id) { seen.push(placed.id); self.table_lines(t, &mut out); }
+                        continue;
+                    }
                     for line in &placed.lines {
                         out.push((placed.id, line.start, line.end));
                     }
@@ -1011,10 +1020,25 @@ impl WriterView {
         out
     }
 
-    /// The line the caret is on, as an index into `flat_lines`.
-    fn caret_line(&self, flat: &[(BlockId, usize, usize)]) -> Option<usize> {
+    /// The line the caret is on, as an index into `flat`.
+    fn caret_line(&self, flat: &[(BlockId, usize, usize)]) -> Option<usize> { flat.iter().position(|line| self.caret_on(*line)) }
+
+    /// The caret is on this line. Where a line wraps, its end is the start of the next one: there
+    /// it is on the next, but for `line_end`.
+    fn caret_on(&self, (id, start, end): (BlockId, usize, usize)) -> bool {
         let head = self.core.sel.head;
-        flat.iter().position(|(id, start, end)| *id == head.block && head.offset >= *start && head.offset <= *end)
+        if head.block != id || !(start..=end).contains(&head.offset) { return false }
+        let wraps = || self.core.text_of(id).and_then(|t| t.text.get(end..)).is_some_and(|t| !t.is_empty() && !t.starts_with(['\n', '\r']));
+        if start == end { true }
+        else if head.offset == end { self.line_end == Some(head) || !wraps() }
+        else { head.offset > start || start == 0 || self.line_end != Some(head) }
+    }
+
+    /// The caret went to `p`, which can be past the end of a line that wraps.
+    fn caret_from(&mut self, p: Point<Pixels>) {
+        let head = self.core.sel.head;
+        let along = |h: &render::LineHit| if h.down { p.x >= h.bounds.left() && p.x < h.bounds.right() } else { p.y >= h.bounds.top() && p.y < h.bounds.bottom() };
+        self.line_end = self.line_hits.borrow().iter().any(|h| h.block == head.block && h.end == head.offset && along(h)).then_some(head);
     }
 
     /// Re-flow after an edit or a page-setup change: the actual pagination
@@ -1052,7 +1076,26 @@ impl WriterView {
     /// 字数 for the status bar: the same count as 字数统计 (every block,
     /// nested and in tables; each paragraph ends its last word).
     pub(crate) fn document_word_count(&self) -> usize {
-        crate::docinfo::blocks_word_count(&self.core.doc.blocks)
+        let generation = self.core.generation;
+        if let Some((at, words)) = self.words.get() && at == generation { return words }
+        let words = self.facts.borrow_mut().words(&self.core.doc.blocks);
+        self.words.set(Some((generation, words)));
+        words
+    }
+
+    /// Pages that are drawn wherever the view is scrolled to: ↑ and ↓ go by the
+    /// lines painted around the caret, and the bars of the selected picture and
+    /// of the table in use hang on their boxes.
+    fn needed_pages(&self) -> Vec<usize> {
+        let page_of = |mut id: BlockId| loop {
+            if let Some(i) = comment::pages_with(&self.core, &self.pages, id).find(|&i| layout::page_has_block(&self.pages.pages[i], id)) { return Some(i) }
+            id = self.core.cell_of(id)?.0;
+        };
+        let head = self.core.sel.head;
+        let caret = comment::anchor_location(&self.core, &self.pages, head).map(|at| at.0).or_else(|| page_of(head.block));
+        let mut out: Vec<usize> = caret.into_iter().flat_map(|i| [i.saturating_sub(1), i, i + 1]).collect();
+        out.extend(self.selected_image().filter(|_| self.core.in_block_mode()).into_iter().chain(self.bar_table()).filter_map(page_of));
+        out
     }
 
     /// 1-based page scroll band, excluding the stack's outer padding.
@@ -1080,17 +1123,20 @@ impl WriterView {
         let head = self.core.sel.head;
         // Before a 首字下沉 (outside every row) the caret sits after the letter.
         if head.block == id && head.offset < line.start && self.core.block(id).and_then(|b| b.ext.as_ref()).is_some_and(|e| e.drop_cap.is_some()) && self.core.text_of(id).is_some_and(|t| unicode_segmentation::UnicodeSegmentation::graphemes(&t.text[..line.start], true).count() == 1) { return Some(0); }
-        (head.block == id && head.offset >= line.start && head.offset <= line.end).then(|| head.offset - line.start)
+        self.caret_on((id, line.start, line.end)).then(|| head.offset - line.start)
     }
 
     /// The selected byte range inside this line (relative offsets), if any.
     pub fn selection_in(&self, id: BlockId, line: &layout::Line) -> Option<(usize, usize)> {
-        let (start, end) = self.core.ordered();
-        if start == end {
+        let sel = self.core.sel;
+        if sel.is_collapsed() {
             return None;
         }
-        let order = self.unit_ix.borrow();
+        let facts = self.facts.borrow();
+        let order = facts.order();
         let me = *order.get(&id)?;
+        let at = |p: Pos| (order.get(&p.block).copied().unwrap_or(0), p.offset);
+        let (start, end) = if at(sel.anchor) <= at(sel.head) { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) };
         let a = (*order.get(&start.block)?, start.offset);
         let b = (*order.get(&end.block)?, end.offset);
         let lo = a.max((me, line.start));
@@ -1102,6 +1148,7 @@ impl WriterView {
     pub(crate) fn move_to(&mut self, pos: Pos, extend: bool, cx: &mut Context<Self>) {
         end_ime(&mut self.core, &mut self.ime);
         self.core.cell_sel = None;
+        self.line_end = None;
         if extend {
             self.core.sel.head = pos;
         } else {
@@ -1115,8 +1162,14 @@ impl WriterView {
     /// ←/→ across lines and blocks.
     pub(crate) fn step(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
         end_ime(&mut self.core, &mut self.ime);
-        let flat = self.flat_lines();
-        let head = self.core.sel.head;
+        if !extend && self.core.cell_sel.is_none() && !self.core.sel.is_collapsed() {
+            // A selection ends at the side the key points to.
+            let (s, e) = self.core.ordered();
+            self.goal_x = None;
+            return self.go(self.text_near(if forward { e } else { s }, !forward), false, cx);
+        }
+        let flat = self.lines_near(extend);
+        let head = self.text_near(self.core.sel.head, false);
         let text = self.core.text_of(head.block).map(|t| t.text.clone()).unwrap_or_default();
         let mut pos = head;
         if forward {
@@ -1138,26 +1191,43 @@ impl WriterView {
         }
         if pos != head {
             self.goal_x = None;
-            self.move_to(pos, extend, cx);
+            self.go(pos, extend, cx);
         }
     }
 
     /// ↑/↓ one visual line, keeping the x reached from (the goal column).
     pub(crate) fn step_line(&mut self, down: bool, extend: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        let flat = self.flat_lines();
+        self.core.sel.head = self.text_near(self.core.sel.head, false);
+        let flat = self.lines_near(extend);
         let Some(i) = self.caret_line(&flat) else { return };
-        let goal = self.goal_x.or_else(|| self.caret_x()).unwrap_or(px(0.));
+        let mut goal = self.goal_x.or_else(|| self.caret_x()).unwrap_or(px(0.));
         self.goal_x = Some(goal);
-        let target = if down { flat.get(i + 1) } else if i == 0 { None } else { flat.get(i - 1) };
-        let Some(&t) = target else { return };
-        if let Some(pos) = self.caret_at_x(t, goal) {
-            self.move_to(pos, extend, cx);
+        let left = |line: (BlockId, usize, usize)| self.line_hits.borrow().iter().find(|h| (h.block, h.start, h.end) == line).map(|h| h.bounds.left());
+        let x = left(flat[i]).unwrap_or_default() + goal;
+        let Some(t) = self.line_beyond(&flat, i, down, x) else { return };
+        // Between cells, and into and out of a table, it is the place on the page that counts.
+        let table = self.core.is_in_table(t.0);
+        if self.core.cell_of(t.0) != self.core.cell_of(flat[i].0) && let Some(l) = left(t) { goal = x - l; }
+        if let Some(pos) = self.caret_at_x(t, goal).or(table.then_some(Pos::new(t.0, t.1))) {
+            self.goal_x = Some(goal);
+            self.go(pos, extend, cx);
+            self.line_end = (pos.offset == t.2).then_some(pos);
         }
+    }
+
+    /// `pos`, or the text beside it where that is a picture: 全选 takes those at the ends.
+    fn text_near(&self, pos: Pos, after: bool) -> Pos {
+        if self.core.text_of(pos.block).is_some() { return pos }
+        let us = self.core.units();
+        let Some(i) = us.iter().position(|u| u.id == pos.block) else { return pos };
+        let text = |u: &&crate::editor::core::Unit| u.text && u.id != crate::editor::core::TITLE;
+        let (next, last) = (us[i..].iter().find(text).map(|u| Pos::new(u.id, 0)), us[..i].iter().rev().find(text).map(|u| Pos::new(u.id, self.core.len_of(u.id))));
+        (if after { next.or(last) } else { last.or(next) }).unwrap_or(pos)
     }
 
     /// The caret's x inside the text column, for the goal column.
     fn caret_x(&self) -> Option<Pixels> {
-        let flat = self.flat_lines();
+        let flat = self.lines_near(false);
         let i = self.caret_line(&flat)?;
         let (id, start, end) = flat[i];
         self.line_hits.borrow().iter().find(|h|h.block==id&&h.start==start&&h.end==end).map(|h|h.x_at(self.core.sel.head.offset))
@@ -1195,7 +1265,12 @@ impl WriterView {
     /// Home / End of the caret's line.
     pub(crate) fn line_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
         self.goal_x = None;
-        let flat = self.flat_lines();
+        if let Some(pos) = self.column_edge(end) {
+            self.move_to(pos, extend, cx);
+            self.line_end = end.then_some(pos);
+            return;
+        }
+        let flat = self.lines_near(false);
         let head = self.core.sel.head;
         let line = self.caret_line(&flat).map(|i| flat[i]).or_else(|| {
             self.pages.inlines.get(&head.block)?.iter()
@@ -1203,7 +1278,9 @@ impl WriterView {
                 .map(|line| (head.block, line.start, line.end))
         });
         let Some((id, s, e)) = line else { return };
-        self.move_to(Pos::new(id, if end { e } else { s }), extend, cx);
+        let pos = Pos::new(id, if end { e } else { s });
+        self.move_to(pos, extend, cx);
+        self.line_end = end.then_some(pos);
     }
 
     // ------------------------------------------------------------- pointing
@@ -1213,8 +1290,12 @@ impl WriterView {
         let hits = self.line_hits.borrow();
         let hit = hits.iter().find(|h| point.y >= h.bounds.top() && point.y < h.bounds.bottom()
             && point.x >= h.bounds.left() - px(4.) && point.x <= h.bounds.right() + px(4.))?;
-        let block = hit.block;
-        Some(Pos::new(block, hit.offset_at(point.x)))
+        Some(Pos::new(hit.block, hit.offset_near(point)))
+    }
+
+    /// `pos` is in the selected text.
+    fn selected_at(&self, pos: Pos) -> bool {
+        self.selection_in(pos.block, &layout::Line { start: 0, end: self.core.len_of(pos.block), h: 0. }).is_some_and(|(a, b)| (a..=b).contains(&pos.offset))
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1222,11 +1303,9 @@ impl WriterView {
         // Clicking the page takes the keyboard (the shell's Ribbon is outside
         // this view, so the focus must be claimed here).
         window.focus(&self.focus);
-        if let Some(cell) = self.cell_at(ev.position) {
-            self.on_table_click(&cell, ev, cx);
-            return;
-        }
-        if ev.click_count == 2
+        self.pressed = false;
+        let cell = self.cell_at(ev.position);
+        if ev.click_count == 2 && cell.is_none()
             && let Some((page, footer)) = self.hf_band_at(ev.position)
         {
             self.start_hf_edit(page, footer, cx);
@@ -1237,13 +1316,20 @@ impl WriterView {
         self.spell_menu = None;
         self.img_menu = None;
         self.cell_palette = None;
-        self.core.cell_sel = None;
-        self.hover_table = None;
-        self.hover_cell = None;
+        (self.hover_table, self.hover_cell) = cell.as_ref().map(|c| (c.table, (c.row, c.col))).unzip();
         if self.hf_edit.take().is_some() {
             self.commit_hf(cx);
         }
-        if let Some(pos) = self.pos_at(ev.position, window) {
+        // Column edge (right border) starts a width drag instead.
+        if let Some(c) = cell.as_ref().filter(|c| !c.last_col && (c.bounds.right() - ev.position.x).abs() <= px(4.)) {
+            self.col_drag = Some((c.table, c.col, ev.position.x));
+            return cx.notify();
+        }
+        let pos = match &cell { Some(c) => self.cell_pos(c, ev.position), None => self.pos_at(ev.position, window) };
+        // A cell with only a picture, say.
+        if let Some(c) = cell.filter(|_| pos.is_none()) { self.core.caret_in_cell(c.table, c.row, c.col); }
+        if !ev.modifiers.shift { self.core.cell_sel = None; }
+        if let Some(pos) = pos {
             // M4-equation: double-clicking a formula reopens its dialog with
             // the current LaTeX (the result edits in place via eq_edit_pos).
             if ev.click_count == 2
@@ -1265,35 +1351,30 @@ impl WriterView {
                 self.open_note_edit(n_pos, window, cx);
                 return;
             }
-            self.core.break_coalescing();
-            self.core.sel = Selection::caret(pos);
-            self.goal_x = None;
-            self.dragging = true;
-            cx.notify();
+            self.press_text(pos, ev, cx);
         }
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.ruler_move(ev, cx) { return; }
         self.on_table_move(ev, cx);
-        if !self.dragging {
+        if !self.dragging || self.cell_drag_to(ev.position, cx) {
             return;
         }
         if let Some(pos) = self.pos_at(ev.position, window) {
             self.core.sel.head = pos;
+            self.caret_from(ev.position);
             cx.notify();
         }
     }
 
     fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.ruler_up(cx) { return; }
-        let dragged = self.dragging;
         self.dragging = false;
-        self.cell_drag = false;
         self.col_drag = None;
         // 格式刷 (M9): a finished selection consumes the brush; a locked
         // (double-clicked) one stays armed for the next selection.
-        if dragged && self.brush.is_some() && !self.core.sel.is_collapsed() {
+        if std::mem::take(&mut self.pressed) && self.brush.is_some() && !self.bare_caret() {
             self.apply_brush(cx);
         }
         cx.notify();
@@ -1337,6 +1418,7 @@ impl WriterView {
             self.hf_insert(text, cx);
             return;
         }
+        self.leave_cells();
         if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Typing); }
         self.core.insert_text(text);
         self.core.dirty = false;
@@ -1354,10 +1436,20 @@ impl WriterView {
             self.hf_backspace(cx);
             return;
         }
+        if self.clear_cells(cx) || self.delete_picture(cx) { return; }
         if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.backspace();
         self.core.dirty = false;
         self.changed(cx);
+    }
+
+    /// ⌫ and ⌦ with a picture selected. False if none is.
+    fn delete_picture(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.core.in_block_mode() || self.selected_image().is_none() { return false }
+        self.core.delete_selected_blocks();
+        self.core.dirty = false;
+        self.changed(cx);
+        true
     }
 
     pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
@@ -1367,7 +1459,7 @@ impl WriterView {
             self.changed(cx);
             return;
         }
-        if self.hf_edit.is_some() { return; }
+        if self.hf_edit.is_some() || self.clear_cells(cx) || self.delete_picture(cx) { return; }
         if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.delete_forward();
         self.core.dirty = false;
@@ -1386,6 +1478,7 @@ impl WriterView {
             self.hf_insert("\n", cx);
             return;
         }
+        self.leave_cells();
         if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Other); }
         self.core.enter();
         self.core.dirty = false;
@@ -1412,20 +1505,6 @@ impl WriterView {
             if self.page_setup() != &page_before { self.persist_library_page(cx); }
             if section_page_state(&self.core.doc) != sections_before { self.persist_library_document(cx); }
         }
-    }
-
-    /// ← / → inside the caret's block (block boundaries: M2).
-    fn toggle_marks(&mut self, f: impl Fn(&mut crate::model::Marks) + std::marker::Copy, cx: &mut Context<Self>) {
-        if self.core.sel.is_collapsed() {
-            self.core.checkpoint(EditKind::Typing);
-            let mut marks = self.core.pending_marks.take().unwrap_or_default();
-            f(&mut marks);
-            self.core.pending_marks = Some(marks);
-        } else {
-            self.core.apply_marks(f);
-        }
-        self.core.dirty = false;
-        self.changed(cx);
     }
 
     /// ⌥⌘M / Ribbon 新建批注: the dialog needs a selection first.
@@ -1480,12 +1559,23 @@ impl WriterView {
         self.changed(cx);
     }
 
-    /// Tab: a list item nests (Shift+Tab lifts it), anything else gets a
-    /// tab character that lines up at the next 制表位.
+    /// Tab: a list item nests (Shift+Tab lifts it), in a table the next cell
+    /// (or the one before) has the caret, and after the last one a new row;
+    /// anything else gets a tab character that lines up at the next 制表位.
     pub fn tab_key(&mut self, shift: bool, cx: &mut Context<Self>) {
         let list = self.core.block(self.core.sel.head.block).is_some_and(|b| b.kind.is_list());
-        if list && self.core.sel.is_collapsed() && (shift || self.core.sel.head.offset == 0) { self.indent(shift, cx); }
-        else if !shift { self.insert_text("\t", cx); }
+        if list && self.bare_caret() && (shift || self.core.sel.head.offset == 0) { return self.indent(shift, cx) }
+        if self.hf_edit.is_none() && !self.core.is_code(self.core.sel.head.block) && self.core.is_in_table(self.core.sel.head.block) {
+            end_ime(&mut self.core, &mut self.ime);
+            let before = self.core.generation;
+            self.core.cell_step(!shift);
+            (self.core.cell_sel, self.goal_x) = (None, None);
+            if self.core.generation != before { return self.changed(cx) }
+            self.show_track_error(cx);
+            self.autoscroll_pending = true;
+            return cx.notify();
+        }
+        if !shift { self.insert_text("\t", cx); }
     }
 
     /// 缩进 增/减 (Ribbon ⇤ ⇥).
@@ -1525,11 +1615,11 @@ impl WriterView {
     /// Apply the 格式刷 (a non-empty text selection consumes it unless sticky).
     pub fn apply_brush(&mut self, cx: &mut Context<Self>) {
         let Some(brush) = self.brush.as_ref() else { return };
-        if self.core.sel.is_collapsed() {
+        if self.bare_caret() {
             return;
         }
         let brush: &'static crate::model::Marks = Box::leak(Box::new(brush.clone()));
-        self.core.apply_marks(move |m| {
+        self.mark_selection(move |m| {
             m.bold = brush.bold;
             m.set_regular(brush.regular());
             m.italic = brush.italic;
@@ -1560,9 +1650,10 @@ impl WriterView {
 
     /// 分隔线 (Ribbon 插入 › 分隔线).
     pub fn insert_divider(&mut self, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
+        let line = crate::model::Block::new(crate::model::BlockKind::Divider, crate::model::RichText::default());
+        if self.core.doc.tracking.enabled { return self.put_tracked(line, cx) }
         self.core.checkpoint(EditKind::Other);
-        self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Divider, crate::model::RichText::default())]);
+        self.core.insert_blocks(vec![line]);
         self.core.dirty = false;
         self.changed(cx);
     }
@@ -1603,19 +1694,15 @@ impl WriterView {
         if reviewed {
             self.review_cursor = None;
             self.changed(cx);
-        } else {
+        } else if !self.show_track_error(cx) {
             self.toast("光标处没有修订");
         }
     }
 
     /// 审阅 › 接受/拒绝所有修订.
     pub fn review_all(&mut self, accept: bool, cx: &mut Context<Self>) {
-        if self.core.review_all(accept) > 0 {
-            self.review_cursor = None;
-            self.changed(cx);
-        } else {
-            self.toast("文档中没有修订");
-        }
+        let n = self.core.review_all(accept);
+        self.reviewed(n, "文档中没有修订", cx);
     }
 
     /// task-34 审阅 › 接受/拒绝所选修订: applies the review only inside the
@@ -1625,11 +1712,18 @@ impl WriterView {
             self.toast("请先选择一段文字");
             return;
         }
-        if self.core.review_range(self.core.sel.anchor, self.core.sel.head, accept) > 0 {
+        let n = self.core.review_range(self.core.sel.anchor, self.core.sel.head, accept);
+        self.reviewed(n, "所选范围没有修订", cx);
+    }
+
+    /// After a review of `n` changes. Some of them can be left, with a reason: the others are reviewed all the same.
+    fn reviewed(&mut self, n: usize, none: &str, cx: &mut Context<Self>) {
+        let left = self.core.take_track_error();
+        if n > 0 {
+            self.review_cursor = None;
             self.changed(cx);
-        } else {
-            self.toast("所选范围没有修订");
         }
+        if let Some(error) = left { let (zh, en) = error.message(); self.toast(crate::settings::tr(zh, en)); cx.notify(); } else if n == 0 { self.toast(none); }
     }
 
     /// task-35: insert a 文本框 at the caret (插入 › 文本框).
@@ -1794,71 +1888,19 @@ impl WriterView {
     }
 
     pub fn bold(&mut self, cx: &mut Context<Self>) {
-        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.bold);
-        self.toggle_marks(move |m| m.bold = on, cx);
+        self.toggle_mark(|m| m.bold, |m, on| m.bold = on, cx);
     }
 
     pub fn italic(&mut self, cx: &mut Context<Self>) {
-        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.italic);
-        self.toggle_marks(move |m| m.italic = on, cx);
+        self.toggle_mark(|m| m.italic, |m, on| m.italic = on, cx);
     }
 
     pub fn underline(&mut self, cx: &mut Context<Self>) {
-        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.underline);
-        self.toggle_marks(move |m| m.underline = on, cx);
+        self.toggle_mark(|m| m.underline, |m, on| m.underline = on, cx);
     }
 
     pub fn strike(&mut self, cx: &mut Context<Self>) {
-        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.strike);
-        self.toggle_marks(move |m| m.strike = on, cx);
-    }
-
-    pub fn copy(&mut self, cx: &mut Context<Self>) {
-        let text = self.core.selected_text();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-        cx.notify();
-    }
-
-    pub fn cut(&mut self, cx: &mut Context<Self>) {
-        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
-            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
-            self.changed(cx);
-            return;
-        }
-        let text = self.core.selected_text();
-        if text.is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
-        self.core.delete_selection();
-        self.core.dirty = false;
-        self.changed(cx);
-    }
-
-    pub fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
-        self.insert_text(&text, cx);
-    }
-
-    /// ⇧⌘V / 只粘贴文本: clipboard text only, no Markdown parsing.
-    pub fn paste_plain(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
-        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
-            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
-            self.changed(cx);
-            return;
-        }
-        if self.hf_edit.is_some() {
-            self.hf_insert(&text, cx);
-            return;
-        }
-        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Typing); }
-        self.core.paste_text(&text);
-        self.core.dirty = false;
-        self.changed(cx);
+        self.toggle_mark(|m| m.strike, |m, on| m.strike = on, cx);
     }
 
     /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects);
@@ -1878,11 +1920,11 @@ impl WriterView {
             m.color_hex = None;
             m.vert = None;
         };
-        if self.core.sel.is_collapsed() {
+        if self.bare_caret() {
             self.core.pending_marks = None;
             self.core.apply_marks_to_blocks(&[self.core.sel.head.block], clear);
         } else {
-            self.core.apply_marks(clear);
+            self.mark_selection(clear);
         }
         self.core.dirty = false;
         self.changed(cx);
@@ -1891,13 +1933,13 @@ impl WriterView {
     /// ⌘A: the whole body as one text selection. `Core::select_all` escalates
     /// to block selection, which the page painter does not draw.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        // In a table: first the cell, then the whole table, then the document.
-        if let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) {
+        // In a table: first the cell's text, then the whole table, then the document.
+        if let Some((table, ..)) = self.core.cell_of(self.core.sel.head.block) {
             let whole = self.cell_selection(table).is_some_and(|(r0, c0, r1, c1)| {
                 self.core.table(table).is_some_and(|t| r0 == 0 && c0 == 0 && r1 + 1 >= t.rows.len() && c1 + 1 >= t.ncols())
             });
-            if self.core.cell_sel.is_none() {
-                self.core.cell_sel = Some(CellSel { table, anchor: (r, c), head: (r, c), kind: CellSelKind::Range });
+            if self.core.cell_sel.is_none() && let Some(text) = self.cell_text().filter(|s| !s.is_collapsed() && *s != self.core.sel) {
+                self.core.sel = text;
                 cx.notify();
                 return;
             }
@@ -1911,7 +1953,8 @@ impl WriterView {
             self.core.cell_sel = None;
         }
         let units = self.core.units();
-        let body: Vec<_> = units.iter().filter(|u| u.text && u.id != crate::editor::core::TITLE).collect();
+        // (With the pictures before and after the text.)
+        let body: Vec<_> = units.iter().filter(|u| u.id != crate::editor::core::TITLE).collect();
         let (Some(first), Some(last)) = (body.first(), body.last()) else { return };
         self.core.block_sel = None;
         self.core.sel = Selection { anchor: Pos::new(first.id, 0), head: Pos::new(last.id, self.core.len_of(last.id)) };
@@ -2034,8 +2077,11 @@ impl WriterView {
     }
 
     /// 目录窗格 (M6): headings → level indent + page number, click to jump.
-    fn nav_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().flex().flex_col().gap(px(1.)).py(px(4.));
+    fn nav_pane(&self, view_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        const ROW: f32 = 23.;
+        const GAP: f32 = 1.;
+        const PAD: f32 = 4.;
+        let mut list = div().flex().flex_col().gap(px(GAP)).py(px(PAD));
         let shown = toc_entries(&self.toc, 3);
         if shown.is_empty() {
             list = list.child(
@@ -2048,12 +2094,18 @@ impl WriterView {
                     .child(crate::settings::text("文档中没有标题。为段落设置“标题 1/2/3”样式后，会在这里显示文档结构。")),
             );
         } else {
-            for (i, e) in shown.into_iter().enumerate() {
+            // Only the rows in sight are drawn, with room for the others.
+            let heights = vec![ROW; shown.len()];
+            let near = crate::ui::in_sight(&heights, PAD, GAP, -f32::from(self.nav_scroll.offset().y), view_h);
+            let room = |n: usize| (n > 0).then(|| div().flex_none().h(px(n as f32 * (ROW + GAP) - GAP)));
+            let (start, rest) = (near.start, shown.len() - near.end);
+            list = list.children(room(start));
+            for (i, e) in shown.into_iter().enumerate().take(near.end).skip(start) {
                 let page = e.page.saturating_sub(1);
                 list = list.child(
                     div()
                         .id(("nav-row", i))
-                        .h(px(23.))
+                        .h(px(ROW))
                         .pl(px(10. + (e.level.max(1) as f32 - 1.) * 12.))
                         .pr(px(8.))
                         .mx(px(4.))
@@ -2070,6 +2122,7 @@ impl WriterView {
                         .child(div().flex_none().text_color(Theme::text_caption()).child(e.page.to_string())),
                 );
             }
+            list = list.children(room(rest));
         }
         div()
             .w(px(196.))
@@ -2090,7 +2143,7 @@ impl WriterView {
                     .text_color(Theme::text_caption())
                     .child(crate::settings::text("导航")),
             )
-            .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.nav_scroll).child(list))
             .into_any_element()
     }
 
@@ -2103,6 +2156,7 @@ impl WriterView {
     /// `ToggleNav` (status bar ｜ Ribbon 视图 › 导航): show/hide the TOC pane.
     pub fn toggle_nav(&mut self, cx: &mut Context<Self>) {
         self.nav_open = !self.nav_open;
+        self.nav_scroll = ScrollHandle::new();
         cx.notify();
     }
 
@@ -2140,6 +2194,7 @@ impl WriterView {
                             .w(px(220.))
                             .py(px(4.))
                             .children(self.spell_rows(cx))
+                            .children(self.numbering_rows(cx))
                             .children([
                                 item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
                                 item("tm-copy", "复制", "⌘C").on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
@@ -2223,7 +2278,7 @@ impl WriterView {
     /// reached the page would move the caret, and the bar be gone before the
     /// click. A drag that crosses it goes on in the page.
     fn float_bar(&self, id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
-        let dragging = self.dragging || self.cell_drag || self.col_drag.is_some();
+        let dragging = self.dragging || self.col_drag.is_some();
         crate::ui::popover().id(id).debug_selector(move || format!("writer-{id}")).when(!dragging, |d| d.occlude())
             .on_any_mouse_down(cx.listener(|this, _, window, _| window.focus(&this.focus)))
     }
@@ -2409,6 +2464,7 @@ impl WriterView {
                             .w(px(180.))
                             .py(px(4.))
                             .children(self.spell_rows(cx))
+                            .children(self.numbering_rows(cx))
                             .children([
                                 item("tm-row-above", "上方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, false, cx))).into_any_element(),
                                 item("tm-row-below", "下方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, true, cx))).into_any_element(),
@@ -2429,8 +2485,8 @@ impl WriterView {
         )
     }
 
-    fn page_area(&self, zoom: f32, cx: &mut Context<Self>) -> AnyElement {
-        let pages = render::render_pages(self, zoom, cx);
+    fn page_area(&self, zoom: f32, view_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let pages = render::render_pages(self, zoom, view_h, cx);
         let entity = cx.entity();
         let focus = self.focus.clone();
         let ruler = self.ruler_open.then(|| self.ruler_el(zoom, cx));
@@ -2488,17 +2544,12 @@ fn page_info_changed(before:(usize,usize),after:(usize,usize))->bool {before!=af
 
 impl Render for WriterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.unit_ix.borrow_mut().clear();
-        {
-            let mut order = self.unit_ix.borrow_mut();
-            for (i, u) in self.core.units().into_iter().enumerate() {
-                order.insert(u.id, i);
-            }
-        }
+        if !self.core.sel.is_collapsed() { self.facts.get_mut().see_order(&self.core.doc); }
         let repaginate=self.pages_stale||self.pages.pages.is_empty();
         let page_info_before_repaginate=repaginate.then(||(self.current_page().max(1),self.pages.len().max(1)));
         if repaginate {
-            self.repaginate(window);
+            self.lay_out_part(window);
+            if self.opening.is_some() { window.request_animation_frame(); }
         }
         // Filled again while painting; clicks read last frame's positions.
         self.line_hits.borrow_mut().clear();
@@ -2508,7 +2559,7 @@ impl Render for WriterView {
         self.img_hits.borrow_mut().clear();
         let viewport = window.viewport_size();
         let pane = (f32::from(viewport.width), f32::from(viewport.height) - crate::ribbon::TOTAL_H - 36. - 26.);
-        let page = self.pages.pages.iter().map(|p| p.setup.size_px()).fold(self.page_setup().size_px(), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        let page = self.largest_page();
         // `zoom` is the displayed percentage; the page is laid out at 72 dpi.
         let zoom = if self.zoom > 0. { self.zoom } else { render::fit_page(pane, page) };
         let scale = zoom * render::BASE_SCALE;
@@ -2535,14 +2586,14 @@ impl Render for WriterView {
                 .bg(render::desk())
                 .track_focus(&self.focus)
                 .key_context("Writer")
-                .on_action(cx.listener(|this, _: &MoveLeft, _, cx| this.step(false, false, cx)))
-                .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.step(true, false, cx)))
-                .on_action(cx.listener(|this, _: &MoveUp, window, cx| this.step_line(false, false, window, cx)))
-                .on_action(cx.listener(|this, _: &MoveDown, window, cx| this.step_line(true, false, window, cx)))
-                .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(false, true, cx)))
-                .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(true, true, cx)))
-                .on_action(cx.listener(|this, _: &SelectUp, window, cx| this.step_line(false, true, window, cx)))
-                .on_action(cx.listener(|this, _: &SelectDown, window, cx| this.step_line(true, true, window, cx)))
+                .on_action(cx.listener(|this, _: &MoveLeft, window, cx| this.arrow(Arrow::Left, false, window, cx)))
+                .on_action(cx.listener(|this, _: &MoveRight, window, cx| this.arrow(Arrow::Right, false, window, cx)))
+                .on_action(cx.listener(|this, _: &MoveUp, window, cx| this.arrow(Arrow::Up, false, window, cx)))
+                .on_action(cx.listener(|this, _: &MoveDown, window, cx| this.arrow(Arrow::Down, false, window, cx)))
+                .on_action(cx.listener(|this, _: &SelectLeft, window, cx| this.arrow(Arrow::Left, true, window, cx)))
+                .on_action(cx.listener(|this, _: &SelectRight, window, cx| this.arrow(Arrow::Right, true, window, cx)))
+                .on_action(cx.listener(|this, _: &SelectUp, window, cx| this.arrow(Arrow::Up, true, window, cx)))
+                .on_action(cx.listener(|this, _: &SelectDown, window, cx| this.arrow(Arrow::Down, true, window, cx)))
                 .on_action(cx.listener(|this, _: &LineStart, _, cx| this.line_edge(false, false, cx)))
                 .on_action(cx.listener(|this, _: &LineEnd, _, cx| this.line_edge(true, false, cx)))
                 .on_action(cx.listener(|this, _: &Backspace, _, cx| this.backspace(cx)))
@@ -2554,6 +2605,11 @@ impl Render for WriterView {
                 .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
                 .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
                 .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+                .on_action(cx.listener(|this, _: &PastePlain, _, cx| this.paste_plain(cx)))
+                .on_action(cx.listener(|this, _: &InsertLink, window, cx| this.open_link_dialog(window, cx)))
+                .on_action(cx.listener(|this, _: &AlignLeft, _, cx| this.align_selection(crate::model::Align::Left, cx)))
+                .on_action(cx.listener(|this, _: &AlignCenter, _, cx| this.align_selection(crate::model::Align::Center, cx)))
+                .on_action(cx.listener(|this, _: &AlignRight, _, cx| this.align_selection(crate::model::Align::Right, cx)))
                 .on_action(cx.listener(|this, _: &Bold, _, cx| this.bold(cx)))
                 .on_action(cx.listener(|this, _: &Italic, _, cx| this.italic(cx)))
                 .on_action(cx.listener(|this, _: &Underline, _, cx| this.underline(cx)))
@@ -2583,7 +2639,7 @@ impl Render for WriterView {
                     if this.hf_edit.is_some() {
                         this.end_hf_edit(cx);
                     }
-                    if closed {
+                    if closed || this.core.cell_sel.take().is_some() {
                         cx.notify();
                     }
                 }))
@@ -2619,8 +2675,8 @@ impl Render for WriterView {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .when(self.nav_open, |d| d.child(self.nav_pane(cx)))
-                        .child(if self.outline.open { self.outline_el(cx) } else { self.page_area(scale, cx) })
+                        .when(self.nav_open, |d| d.child(self.nav_pane(viewport.height.into(), cx)))
+                        .child(if self.outline.open { self.outline_el(window, cx) } else { self.page_area(scale, viewport.height.into(), cx) })
                         .when(self.styles_open, |d| d.child(self.styles_pane(cx)))
                         .when(self.review_visible, |d| d.child(self.review_pane(cx))),
                 )
@@ -2667,7 +2723,7 @@ fn ime_target(core: &Core, state: &Option<ImeState>, requested: Option<std::ops:
     }
     let selection = core.sel;
     if selection.anchor.block != selection.head.block {
-        return Err(crate::editor::core::TrackEditError::CrossParagraph);
+        return Err(crate::editor::core::TrackEditError::InvalidRange);
     }
     let id = selection.head.block;
     let text = core.text_of(id).ok_or(crate::editor::core::TrackEditError::Structure)?;
@@ -2680,7 +2736,7 @@ fn apply_ime_update(core: &mut Core, state: &mut Option<ImeState>, requested: Op
     if text.is_empty() {
         return cancel_ime(core, state);
     }
-    if state.is_none() && !core.doc.tracking.enabled && requested.is_none()
+    if state.is_none() && requested.is_none()
         && (core.sel.anchor.block != core.sel.head.block || core.text_of(core.sel.head.block).is_none())
     {
         core.begin_text_composition();
@@ -2725,6 +2781,11 @@ fn apply_ime_update(core: &mut Core, state: &mut Option<ImeState>, requested: Op
 
 fn commit_ime(core: &mut Core, state: &mut Option<ImeState>, requested: Option<std::ops::Range<usize>>, text: &str) -> bool {
     end_stale_ime(core, state);
+    if text.is_empty() && state.is_none() && requested.is_none() && core.sel.anchor.block != core.sel.head.block {
+        let before = core.generation;
+        core.delete_selection();
+        return core.generation != before;
+    }
     if text.is_empty() && state.is_none() {
         let (block, range) = match ime_target(core, state, requested) {
             Ok(target) => target,
@@ -2831,6 +2892,7 @@ impl EntityInputHandler for WriterView {
             self.hf_insert(text, cx);
             return;
         }
+        if !text.is_empty() { self.leave_cells(); }
         let before = self.core.generation;
         let changed = if self.ime.is_some() {
             commit_ime(&mut self.core, &mut self.ime, range, text)
@@ -2871,6 +2933,7 @@ impl EntityInputHandler for WriterView {
             self.hf_insert(new_text, cx);
             return;
         }
+        if !new_text.is_empty() { self.leave_cells(); }
         if apply_ime_update(&mut self.core, &mut self.ime, range, new_text) {
             if let Some(marked) = self.ime.as_ref() {
                 select_ime_range(&mut self.core, marked, new_selected_range);
@@ -2892,16 +2955,19 @@ impl EntityInputHandler for WriterView {
         if start > end { return None; }
         let hits = self.line_hits.borrow();
         let lines: Vec<_> = hits.iter().filter(|h| h.block == id).collect();
-        // Visual lines share the wrap boundary byte: an empty insertion point is the
-        // end of the preceding line unless it is a caret query at the start of live
-        // composition; a non-empty marked range starts where its glyph is painted.
+        // Visual lines share the wrap boundary byte: the caret is on one of the two, and
+        // another empty insertion point the end of the preceding line, unless it is a
+        // query at the start of live composition; a non-empty marked range starts where
+        // its glyph is painted.
         let composing_at_start = self.ime.as_ref().is_some_and(|state| state.block == id && state.range.end > state.range.start && start == state.range.start);
         let contains = |h: &&render::LineHit| start >= h.start && start <= h.end;
         let hit = if start == end && !composing_at_start {
-            lines.iter().copied().find(contains)
+            let caret = |h: &&render::LineHit| Pos::new(id, start) == self.core.sel.head && self.caret_on((id, h.start, h.end));
+            lines.iter().copied().find(caret).or_else(|| lines.iter().copied().find(contains))
         } else {
             lines.iter().copied().rfind(contains)
         }.or_else(|| lines.last().copied())?;
+        if hit.down { let c = hit.caret(start.clamp(hit.start, hit.end)); return Some(Bounds::from_corners(c.origin, hit.caret(end.clamp(hit.start, hit.end)).bottom_right())) }
         let line_end = end.min(hit.end);
         let x0 = hit.bounds.left() + hit.x_at(start.clamp(hit.start, hit.end));
         let x1 = hit.bounds.left() + hit.x_at(line_end.clamp(hit.start, hit.end));
@@ -2947,6 +3013,11 @@ fn section_page_state(doc: &Document) -> Vec<(crate::model::BlockId, PageSetup, 
     });
     sections
 }
+
+#[cfg(test)]
+mod long_tests;
+#[cfg(test)]
+mod flow_tests;
 
 #[cfg(test)]
 mod ime_tests {
@@ -3485,7 +3556,11 @@ mod ime_tests {
             };
             view.core.sel=Selection::caret(Pos::new(wrapped_id,start));
             let empty=EntityInputHandler::bounds_for_range(view,start..start,Bounds::default(),window,cx).unwrap();
-            assert_eq!(empty.top(),first_top,"an empty insertion point at a wrap boundary keeps the preceding line");
+            assert_eq!(empty.top(),second_top,"the caret at a wrap boundary is where the next line begins");
+            view.line_end=Some(view.core.sel.head);
+            let at_end=EntityInputHandler::bounds_for_range(view,start..start,Bounds::default(),window,cx).unwrap();
+            assert_eq!(at_end.top(),first_top,"but for one that went to the end of its line");
+            view.line_end=None;
             let bounds=EntityInputHandler::bounds_for_range(view,start..(start+1),Bounds::default(),window,cx).unwrap();
             assert_eq!(bounds.top(),second_top,"a marked range starting at a wrap boundary must anchor to the next visual line");
             view.ime=Some(ImeState {block:wrapped_id,range:start..(start+1),edited:false,generation:view.core.generation});
@@ -3618,6 +3693,11 @@ mod ime_tests {
                 view.core.sel = caret;
                 let before = view.core.doc.clone();
                 view.table_op(super::TableOp::DeleteRow, cx);
+                if header_rows == 0 {
+                    // Its only row is the table.
+                    assert!(view.notice.is_none() && view.core.has_tracked() && view.core.undo());
+                    return assert_eq!(view.core.doc, before);
+                }
                 assert_eq!(view.core.doc, before);
                 assert!(view.notice.is_some());
                 EntityInputHandler::replace_text_in_range(view, None, "!", window, cx);
@@ -3679,8 +3759,10 @@ mod ime_tests {
             };
             view.on_mouse_down(&click, window, cx);
             assert!(view.focus.is_focused(window));
-            assert_eq!(view.core.sel.head, Pos::new(cell_id, 0));
-            assert!(view.core.cell_sel.is_some_and(|s| s.anchor == (0, 0) && s.head == (0, 0)));
+            // Nothing is painted yet: the end of the cell.
+            assert_eq!(view.core.sel, Selection::caret(Pos::new(cell_id, "CELL baseline".len())));
+            assert!(view.core.cell_sel.is_none());
+            view.core.sel = Selection::caret(Pos::new(cell_id, 0));
 
             view.repaginate(window);
             view.line_edge(true, false, cx);
@@ -3693,10 +3775,10 @@ mod ime_tests {
             assert!(text.spans().any(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)));
 
             view.core.select_cells(super::CellSel { table: table_id, anchor: (0, 0), head: (0, 1), kind: super::CellSelKind::Range });
-            let before = view.core.doc.clone();
-            EntityInputHandler::replace_text_in_range(view, None, "blocked", window, cx);
-            assert_eq!(view.core.doc, before);
-            assert!(view.notice.is_some());
+            // It goes to the caret, in the first of the cells.
+            EntityInputHandler::replace_text_in_range(view, None, "!", window, cx);
+            assert_eq!(view.core.text_of(cell_id).unwrap().text, "!CELL baseline🙂");
+            assert!(view.notice.is_none() && view.core.cell_sel.is_none());
         }).unwrap();
     }
 
@@ -3855,8 +3937,8 @@ mod ime_tests {
         cx.update(|window, app| {
             let view = view.read(app);
             assert!(view.focus.is_focused(window));
-            assert_eq!(view.core.sel.head, Pos::new(id, 0));
-            assert!(view.core.cell_sel.is_some());
+            assert_eq!(view.core.cell_of(view.core.sel.head.block), Some((table_id, 0, 0)));
+            assert!(view.core.sel.is_collapsed() && view.core.cell_sel.is_none());
         });
         cx.simulate_keystrokes("end");
         cx.update(|window, app| window.draw(app).clear());
@@ -4999,9 +5081,9 @@ mod ime_tests {
         tall.custom_paper_mm = Some((180., 320.));
         view.update(cx, |view, cx| {
             view.pages.pages = vec![
-                super::layout::Page { setup: short, ..Default::default() },
-                super::layout::Page { setup: tall, ..Default::default() },
-                super::layout::Page { setup: PageSetup::default(), ..Default::default() },
+                super::layout::Page { setup: short.into(), ..Default::default() },
+                super::layout::Page { setup: tall.into(), ..Default::default() },
+                super::layout::Page { setup: PageSetup::default().into(), ..Default::default() },
             ];
             view.goto_page(1, cx);
             assert_eq!(view.current_page(), 2);
@@ -5026,9 +5108,9 @@ mod ime_tests {
             let first_band = short.size_px().1 * scale + super::render::PAGE_GAP;
             let second_band = tall.size_px().1 * scale + super::render::PAGE_GAP;
             view.pages.pages = vec![
-                super::layout::Page { setup: short, ..Default::default() },
-                super::layout::Page { setup: tall, ..Default::default() },
-                super::layout::Page { setup: PageSetup::default(), ..Default::default() },
+                super::layout::Page { setup: short.into(), ..Default::default() },
+                super::layout::Page { setup: tall.into(), ..Default::default() },
+                super::layout::Page { setup: PageSetup::default().into(), ..Default::default() },
             ];
             for (offset, expected) in [(0., 1), (first_band - 0.5, 1), (first_band + 0.5, 2), (first_band + second_band + 0.5, 3), (10000., 3)] {
                 view.scroll.set_offset(point(px(0.), px(-offset)));
@@ -5091,6 +5173,42 @@ mod ime_tests {
             cx.update(|window, app| window.draw(app).clear());
             view.update(cx, |view, cx| assert!(view.dialogs.read(cx).active.is_none(), "{name} must cancel cleanly"));
         }
+    }
+
+    /// A table in a cell is drawn there, and a click in it puts the caret there.
+    #[gpui::test]
+    fn a_table_in_a_cell_is_drawn_and_edited(cx: &mut TestAppContext) {
+        prepare_page_setup_test(cx);
+        let inner = pureoffice_core::legacy::table_block(vec![vec!["a".into(), "b".into()], vec!["c".into(), "d".into()]]);
+        let mut outer = pureoffice_core::legacy::table_block(vec![vec!["left".into(), "right".into()], vec!["".into(), "".into()]]);
+        let ids = (outer.id, inner.id);
+        if let BlockKind::Table(t) = &mut outer.kind { t.rows[1][1].blocks = vec![Block::text("before"), inner, Block::text("after")]; }
+        let doc = Document { blocks: vec![Block::text("上文"), outer], ..Default::default() };
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(1600.), px(1200.)));
+        draw_scroll_field(cx);
+        draw_scroll_field(cx);
+        let hit = |view: &WriterView, table, r, c| view.cell_hits.borrow().iter().find(|h| (h.table, h.row, h.col) == (table, r, c)).unwrap_or_else(|| panic!("{r} {c}")).bounds;
+        let (cell, slots) = view.update(cx, |view, _| (hit(view, ids.0, 1, 1), [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(r, c)| hit(view, ids.1, r, c))));
+        for s in slots { assert!(s.left() > cell.left() && s.right() < cell.right() && s.top() > cell.top() && s.bottom() < cell.bottom(), "{s:?} {cell:?}"); }
+        assert!(slots[0].right() <= slots[1].left() + px(0.5) && slots[0].bottom() <= slots[2].top() + px(0.5));
+        cx.simulate_click(slots[3].center(), Modifiers::default());
+        draw_scroll_field(cx);
+        cx.simulate_input("甲");
+        draw_scroll_field(cx);
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.cell_of(view.core.sel.head.block), Some((ids.1, 1, 1)));
+            assert!(view.core.table(ids.1).unwrap().rows[1][1].blocks[0].text.text.contains('甲'));
+            // A comment there stands beside its row, under the rows above of both tables.
+            let y = |view: &WriterView, id| super::comment::anchor_location(&view.core, &view.pages, Pos::new(id, 0)).unwrap().1;
+            let (first, last) = { let t = &view.core.table(ids.1).unwrap().rows; (t[0][0].blocks[0].id, t[1][1].blocks[0].id) };
+            let above = view.core.table(ids.0).unwrap().rows[0][0].blocks[0].id;
+            assert!((y(view, first) - y(view, above) - view.pages.table_rows[&ids.0][0]).abs() < 0.01);
+            assert!((y(view, last) - y(view, first) - view.pages.table_rows[&ids.1][0]).abs() < 0.01);
+        });
+        // Beside it is still the cell around it.
+        cx.simulate_click(point(cell.left() + px(9.), cell.bottom() - px(8.)), Modifiers::default());
+        view.update(cx, |view, _| assert_eq!(view.core.cell_of(view.core.sel.head.block), Some((ids.0, 1, 1))));
     }
 
     /// A click on the table's bar works the bar, not the page below it.
@@ -5184,11 +5302,13 @@ mod ime_tests {
         }, None, Default::default(), window, cx));
 
         view.update(cx, |view, window, cx| view.save_to(target.clone(), window, cx)).unwrap();
+        cx.run_until_parked();
         let first_error = view.update(cx, |view, _, _| view.notice.as_ref().map(|notice| notice.to_string())).unwrap();
         assert!(first_error.as_deref().is_some_and(|notice| notice.contains("Permission denied")), "the first save must reproduce the permission failure, got {first_error:?}");
 
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         view.update(cx, |view, window, cx| view.save_to(target.clone(), window, cx)).unwrap();
+        cx.run_until_parked();
         view.update(cx, |view, _, _| {
             let notice = view.notice.as_ref().map(|notice| notice.to_string());
             assert!(view.path.as_deref() == Some(target.as_path()));
@@ -6153,6 +6273,7 @@ mod ime_tests {
         println!("OFFICE_WINDOW id={window_id} requested_bounds=1000x800_GPUI_logical_pixels viewport={:.1}x{:.1}_logical_pixels scale_factor={scale:.3} native_geometry_or_CoreText_equivalence=false",f32::from(viewport.width),f32::from(viewport.height));
 
         cx.update(|window,app|office.update(app,|office,cx|office.open_path(fixture.0.clone(),window,cx)));
+        cx.run_until_parked();
         let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
         let office_id=format!("{:?}",office.entity_id());
         let document_id=format!("{:?}",writer.entity_id());

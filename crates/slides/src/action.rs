@@ -83,7 +83,8 @@ impl Presentation {
             hit
         }
         for i in 0..self.slides.len() {
-            if clear(&mut self.slides[i].shapes, &parts) { self.slides[i].dirty = true; }
+            let dangling = |s: &Shape| matches!(&s.action, Some(Action::Slide { part, .. }) if !parts.contains(part));
+            if crate::any_shape(&self.slides[i].shapes, &dangling) && clear(&mut self.slides[i].shapes, &parts) { self.slides[i].dirty = true; }
             let sp = self.slides[i].part.clone();let mut rels = self.pkg.rels(&sp);let n = rels.len();
             rels.retain(|r| r.external || !r.kind.ends_with("/slide") || parts.contains(&r.target));
             if rels.len() != n { self.pkg.set_rels(&sp, &rels); }

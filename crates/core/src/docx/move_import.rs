@@ -32,7 +32,7 @@ fn paragraph(element: &El, half: &Half) -> Option<(El, String, String)> {
                 if index != 0 || seen_properties || !attrs(child, &[]) { return None; } seen_properties = true;
                 let mut seen = HashSet::new();
                 for property in elements(child)? {
-                    let valid = match property.name.as_str() { "w:b" | "w:i" | "w:strike" => attrs(property, &[]), "w:u" => attrs(property, &["w:val"]) && property.val() == "single", _ => false };
+                    let valid = match property.name.as_str() { "w:b" | "w:bCs" | "w:i" | "w:iCs" | "w:strike" => attrs(property, &[]), "w:u" => attrs(property, &["w:val"]) && property.val() == "single", _ => false };
                     if !valid || !property.children.is_empty() || !seen.insert(&property.name) { return None; }
                 }
             } else if matches!(child.name.as_str(), "w:tab" | "w:br") {

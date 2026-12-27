@@ -1,6 +1,5 @@
-use statrs::distribution::{Discrete, DiscreteCDF, Poisson};
-
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -68,18 +67,8 @@ impl<'a> Model<'a> {
             return CalcResult::Number(result);
         }
 
-        let dist = match Poisson::new(lambda) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for POISSON.DIST".to_string(),
-                }
-            }
-        };
-
-        let prob = if cumulative { dist.cdf(k) } else { dist.pmf(k) };
+        // pureoffice: statrs never returns for a large mean
+        let prob = tails::poisson(Part::of(cumulative), k, lambda);
 
         if !prob.is_finite() {
             return CalcResult::Error {

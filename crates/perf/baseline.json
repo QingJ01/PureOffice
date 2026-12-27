@@ -1,0 +1,23 @@
+{
+  "markdown/import/200000": 111.466,
+  "pdf/open/200": 0.448,
+  "pdf/page/200": 7.664,
+  "pdf/read-text/200": 49.036,
+  "pdf/search-again/200": 0.174,
+  "sheet/copy/5000": 0.489,
+  "sheet/edit-cell/5000": 0.407,
+  "sheet/find-nothing/5000": 77.239,
+  "sheet/lookups/4000": 7.861,
+  "sheet/open/5000": 84.194,
+  "sheet/recalculate/5000": 23.296,
+  "sheet/running-totals/4000": 3.488,
+  "sheet/save/5000": 64.84,
+  "sheet/statistics/5000": 2.395,
+  "sheet/undo/5000": 2.211,
+  "slides/copy/100": 0.026,
+  "slides/open/100": 12.389,
+  "slides/save/100": 7.885,
+  "writer/open/2000": 53.164,
+  "writer/save/2000": 5.568,
+  "writer/undo/2000": 0.127
+}

@@ -10,10 +10,19 @@
 //! `Chunk`, `Line`, `Placed`, `can_break`, `paginate`): a page is a list of
 //! bands, a band is a run of chunks that must stay together, a chunk is a
 //! (possibly split) block, a line is a byte range inside that block's text.
+//!
+//! This file measures blocks (`lay`); `flow` puts them on pages, and after an
+//! edit measures and places again only what changed.
 
 use super::images;
-use crate::model::{Align, Block, BlockId, BlockKind, Document, SectionBreak};
+#[cfg(test)]
+pub use super::flow::paginate;
+use crate::editor::core::ordered_marker;
+use crate::model::{Align, Block, BlockId, BlockKind};
+#[cfg(test)]
+use crate::model::Document;
 use crate::page::PageSetup;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Metrics of one paragraph style, in px at 96 dpi.
@@ -27,6 +36,8 @@ pub struct RunStyle {
     pub after: f32,
     /// Left indent inside the text column.
     pub indent: f32,
+    /// Room for a list marker between the indent and the text.
+    pub marker: f32,
     pub bold: bool,
     pub mono: bool,
     /// Draw the caret/list marker in this style.
@@ -36,8 +47,8 @@ pub struct RunStyle {
 }
 
 impl RunStyle {
-    fn new(size: f32, line: f32, before: f32, after: f32) -> Self {
-        RunStyle { size, line, before, after, indent: 0., bold: false, mono: false, strike: false, ink: None }
+    pub(super) fn new(size: f32, line: f32, before: f32, after: f32) -> Self {
+        RunStyle { size, line, before, after, indent: 0., marker: 0., bold: false, mono: false, strike: false, ink: None }
     }
 }
 
@@ -116,8 +127,7 @@ pub fn run_style(kind: &BlockKind, depth: usize) -> RunStyle {
             _ => RunStyle { bold: true, ..RunStyle::new(BODY_SIZE, BODY_LINE, 10., 6.) },
         },
         BlockKind::Code { .. } => RunStyle { mono: true, indent: 0., ..RunStyle::new(12., 20., 8., 8.) },
-        BlockKind::Quote => RunStyle { indent: 24., ..RunStyle::new(BODY_SIZE, BODY_LINE, 8., 8.) },
-        BlockKind::Callout { .. } => RunStyle { indent: 12., ..RunStyle::new(BODY_SIZE, BODY_LINE, 8., 8.) },
+        BlockKind::Quote | BlockKind::Callout { .. } => RunStyle::new(BODY_SIZE, BODY_LINE, 8., 8.),
         BlockKind::Todo { done: true } => RunStyle { strike: true, ..RunStyle::new(BODY_SIZE, BODY_LINE, 2., 2.) },
         BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => RunStyle::new(BODY_SIZE, BODY_LINE, 2., 2.),
         BlockKind::Text => RunStyle::new(BODY_SIZE, BODY_LINE, 6., 6.),
@@ -127,6 +137,7 @@ pub fn run_style(kind: &BlockKind, depth: usize) -> RunStyle {
     if kind.is_list() || (depth > 0 && kind.nests()) {
         s.indent += 18. * depth as f32;
     }
+    if kind.is_list() { s.marker = MARKER_W; }
     s
 }
 
@@ -148,7 +159,7 @@ impl Line {
 }
 
 /// A block, or the part of one that fits on a page.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub id: BlockId,
     pub style: RunStyle,
@@ -157,7 +168,8 @@ pub struct Placed {
     /// Top of the chunk inside the text column.
     pub y: f32,
     pub x: f32,
-    /// Bullet / number / checkbox drawn before the first line.
+    /// Bullet / number / checkbox drawn before the first line. Its room
+    /// (`style.marker`) is kept on the pages the item runs on to as well.
     pub marker: Option<String>,
     /// Block that cannot be split (table, image, divider); `h` is its height.
     pub atomic: bool,
@@ -173,6 +185,21 @@ pub struct Placed {
     /// 首行缩进 and 右缩进 (px), applied when painting the lines.
     pub indent_first: f32,
     pub indent_right: f32,
+    /// What this page has of a table that takes more than one.
+    pub part: Option<TablePart>,
+    /// A heading row shown again: only to be read there.
+    pub again: bool,
+    /// The 引用 and 高亮块 it is in.
+    pub frames: Vec<Frame>,
+}
+
+/// A table from `from` down to `to`, under its heading rows (`head` tall) if they are shown again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TablePart { pub from: f32, pub to: f32, pub head: f32 }
+
+impl TablePart {
+    /// How far down in this part of the table something is that is `y` down in all of it.
+    pub fn at(&self, y: f32) -> Option<f32> { (y > self.from - 0.01 && y < self.to - 0.01).then_some(y - self.from + self.head) }
 }
 
 impl Placed {
@@ -183,17 +210,17 @@ impl Placed {
 
 /// A run of placements that must stay on one page (a heading and the first
 /// line it introduces, a paragraph that fits whole, …).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Band {
     pub placements: Vec<Placed>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Page {
     pub bands: Vec<Band>,
     pub notes: Vec<super::notes::NoteLine>,
     pub note_title: Option<&'static str>,
-    pub setup: PageSetup,
+    pub setup: Arc<PageSetup>,
     pub section_end: Option<BlockId>,
     pub section_ends: Vec<BlockId>,
     pub section_id: Option<BlockId>,
@@ -205,18 +232,59 @@ pub struct Page {
     pub used: f32,
 }
 
+/// A paragraph as it was measured: the line breaks hold for this text, style
+/// and width.
+#[derive(Clone, Debug)]
+struct Measured { block: Block, style: RunStyle, width: f32, lines: Vec<Line> }
+
+/// Breaks paragraphs into lines, or knows them from the blocks they replace:
+/// shaping text is most of what a layout costs, and a change of one cell or
+/// of an alignment leaves the other texts as they were.
+pub struct Meter<'a> {
+    measure: Measure<'a>,
+    known: rustc_hash::FxHashMap<BlockId, Measured>,
+    done: Vec<Measured>,
+}
+
+impl<'a> Meter<'a> {
+    pub fn new(measure: Measure<'a>) -> Self { Meter { measure, known: Default::default(), done: vec![] } }
+
+    /// The paragraphs of a block that is measured again, or gone.
+    pub fn know(&mut self, laid: &Laid) { self.known.extend(laid.measured.iter().map(|m| (m.block.id, m.clone()))); }
+
+    pub fn raw(&mut self) -> Measure<'_> { &mut *self.measure }
+
+    /// Not known from before: what shows a number of the document (equations,
+    /// notes) and tabs, whose stops are the paragraph's. An empty paragraph
+    /// can stand for the marks waiting at the caret.
+    fn lines(&mut self, b: &Block, style: &RunStyle, width: f32) -> Vec<Line> {
+        if b.text.text.is_empty() || b.text.text.contains(['\u{fffc}', '\t']) { return (self.measure)(b, style, width) }
+        let known = self.known.get(&b.id).filter(|m| m.width == width && m.style == *style && (m.block.same(b) || m.block.text == b.text)).map(|m| m.lines.clone());
+        let lines = known.unwrap_or_else(|| (self.measure)(b, style, width));
+        self.done.push(Measured { block: b.clone(), style: *style, width, lines: lines.clone() });
+        lines
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Pages {
     pub pages: Vec<Page>,
     /// Kept for table splitting (M2) and the tests.
     #[allow(dead_code)]
     pub content_h: f32,
-    /// Cheap key: repaginate only when it changes (used by the tests and, from M2,
-    /// by the page-map cache).
-    #[allow(dead_code)]
+    /// Changes with anything pagination depends on.
+    #[cfg(test)]
     pub fingerprint: u64,
     pub inlines: std::collections::HashMap<BlockId,Vec<Line>>,
+    /// The rows of the tables, and one for a picture or another box in a cell.
     pub table_rows: std::collections::HashMap<BlockId,Vec<f32>>,
+    /// First `katexEqnNo` per block: paint gives every equation the number
+    /// measuring counted out.
+    pub eq_nos: Arc<Numbers>,
+    /// task-30: first footnote number per block (`notes::number`).
+    pub note_nos: Arc<Numbers>,
+    /// What the next layout goes on from.
+    pub(super) kept: super::flow::Kept,
 }
 
 impl Pages {
@@ -232,6 +300,14 @@ impl Pages {
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// How far down in its cell a block of a table is, at the line with `offset` in it.
+    pub(super) fn in_cell(&self, table: BlockId, t: &crate::model::Table, (r, c): (usize, usize), id: BlockId, offset: usize) -> f32 {
+        let Some((cell, rows)) = t.rows.get(r).and_then(|row| row.get(c)).zip(self.table_rows.get(&table)) else { return 0. };
+        if goes_down(cell) { return 0. }
+        let parts = cell_parts(cell, rows.iter().skip(r).take(cell.rowspan.max(1) as usize).sum(), &self.inlines, &self.table_rows);
+        parts.iter().find(|p| p.para.block.id == id).map_or(0., |p| p.line_at(offset))
     }
 }
 
@@ -301,47 +377,195 @@ pub fn para_lines(text: &str, style: &RunStyle, width: f32) -> Vec<Line> {
 struct Row<'a> {
     block: &'a Block,
     depth: usize,
+    /// How many lists it is in, which numbers are written after (1. a. i.).
+    level: usize,
+    item: Item,
+    /// How much further in the lists around it have their text, for wide numbers, and the 高亮块 around it.
+    inset: f32,
+    /// Where what takes no indent of its own stands in the 引用 or 高亮块 around it, and what that keeps free on the right.
+    sides: (f32, f32),
+    /// The 引用 and 高亮块 around it, the outermost first, and their text colour.
+    frames: Vec<Frame>,
+    ink: Option<u32>,
 }
 
-fn flatten<'a>(blocks: &'a [Block], depth: usize, out: &mut Vec<Row<'a>>) {
-    for b in blocks {
-        out.push(Row { block: b, depth });
-        if b.folded {
-            continue;
-        }
-        if b.kind.nests() || b.kind.is_container() {
-            flatten(&b.children, depth + 1, out);
-        }
+/// A 引用 or 高亮块 around a paragraph, as it is drawn behind it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub id: BlockId,
+    /// How far out of the paragraph it reaches on the left and on the right.
+    pub out: (f32, f32),
+    /// Whether the paragraph is the first and the last in it.
+    pub ends: (bool, bool),
+    /// 高亮块: room above and below the text, and an icon before it.
+    pub field: bool,
+}
+
+/// How far in the text of a 高亮块 is, past the icon, and how far from its right, top and bottom edges.
+const FIELD_LEFT: f32 = 36.;
+const FIELD_PAD: (f32, f32) = (12., 8.);
+
+/// Where a 高亮块's icon is and how large, and how wide a 引用's bar is.
+pub(super) const ICON: (f32, f32) = (10., 16.);
+pub(super) const QUOTE_BAR: f32 = 3.;
+
+/// What the 高亮块 that begin and end with a paragraph need above and below it.
+fn frame_room(frames: &[Frame]) -> (f32, f32) {
+    let n = |end: fn(&Frame) -> bool| frames.iter().filter(|f| f.field && end(f)).count() as f32 * FIELD_PAD.1;
+    (n(|f| f.ends.0), n(|f| f.ends.1))
+}
+
+/// The same in a table cell, whose edge the last one keeps off.
+fn cell_room(frames: &[Frame]) -> (f32, f32) { let (above, below) = frame_room(frames); (above, below + if below > 0. { CELL_TABLE_GAP } else { 0. }) }
+
+/// Something in frames: where its text begins and ends, how far down it is and how tall.
+struct Framed<'a> { frames: &'a [Frame], x: (f32, f32), y: f32, h: f32 }
+
+/// A frame as it is drawn, `icon` far down if that belongs there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Drawn { pub id: BlockId, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub icon: Option<f32> }
+
+impl Page {
+    /// The frames on it, from the top left of the text.
+    pub(super) fn frames(&self) -> Vec<Drawn> {
+        drawn(self.bands.iter().flat_map(|b| &b.placements).filter(|p| !p.overlay).map(|p| (Framed { frames: &p.frames, x: (p.x, self.content_w - p.indent_right.max(0.)), y: p.y, h: p.height() }, !p.continued)))
     }
 }
 
-/// Height of a list marker (`•` / `1.` / `☐`) in px.
+/// One for all paragraphs of a frame that follow each other, before the ones in it.
+fn drawn<'a>(items: impl Iterator<Item = (Framed<'a>, bool)>) -> Vec<Drawn> {
+    let mut out: Vec<Drawn> = vec![];
+    for (item, begins) in items {
+        for (i, f) in item.frames.iter().enumerate() {
+            let (above, below) = frame_room(&item.frames[i..]);
+            let above = if begins { above } else { 0. };
+            let (x, right, y, bottom) = (item.x.0 - f.out.0, item.x.1 + f.out.1, item.y - above, item.y + item.h + below);
+            if let Some(d) = out.iter_mut().rfind(|d| d.id == f.id).filter(|d| d.y <= y && (d.x - x).abs() < 1.) {
+                (d.w, d.h) = (d.w.max(right - d.x), d.h.max(bottom - d.y));
+            } else {
+                out.push(Drawn { id: f.id, x, y, w: right - x, h: bottom - y, icon: (f.field && f.ends.0 && begins).then_some(item.y) });
+            }
+        }
+    }
+    out
+}
+
+impl<'a> Row<'a> {
+    fn top(block: &'a Block, item: Item) -> Self { Row { block, depth: 0, level: 0, item, inset: 0., sides: (0., 0.), frames: vec![], ink: None } }
+
+    /// How it is drawn, before its own 段落属性.
+    fn style(&self) -> RunStyle {
+        let mut style = run_style(&self.block.kind, self.depth);
+        if self.block.kind.nests() { style.indent += self.inset; }
+        if is_numbered(self.block) { style.marker = self.item.w; }
+        if !self.block.kind.nests() { style.indent += self.sides.0; }
+        style.ink = self.ink;
+        style
+    }
+
+    fn marker(&self) -> Option<String> { marker_for(&self.block.kind, self.item.n, self.level) }
+
+    /// The frames around it when its text begins `left` in and ends `right` before the column does.
+    fn framed(&self, left: f32, right: f32) -> Vec<Frame> { self.frames.iter().map(|f| Frame { out: (left - f.out.0, right - f.out.1), ..*f }).collect() }
+}
+
+fn flatten<'a>(row: Row<'a>, out: &mut Vec<Row<'a>>) {
+    let (b, depth) = (row.block, row.depth + 1);
+    let level = if b.kind.is_list() { row.level + 1 } else if b.kind.is_container() { 0 } else { row.level };
+    let mut inset = row.inset + if is_numbered(b) { row.item.w - MARKER_W } else { 0. };
+    let (mut sides, mut frames, mut ink) = (row.sides, row.frames.clone(), row.ink);
+    if matches!(b.kind, BlockKind::Quote | BlockKind::Callout { .. }) {
+        let left = if row.depth > 0 { 18. * row.depth as f32 + row.inset } else { 0. };
+        let field = matches!(b.kind, BlockKind::Callout { .. });
+        frames.push(Frame { id: b.id, out: (left, sides.1), ends: (true, true), field });
+        sides.0 = left + if field { FIELD_LEFT } else { 18. };
+        if field { inset += FIELD_LEFT - 18.; sides.1 += FIELD_PAD.0; }
+        if let BlockKind::Callout { text_color: Some(c), .. } = &b.kind { ink = pureoffice_core::palette::text_color(&c.0).map(|c| u32::from_be_bytes([0, c.r, c.g, c.b])).or(ink); }
+    }
+    if b.kind.is_container() && !b.children.is_empty() {
+        // Only what is in it takes room.
+        let first = out.len();
+        for (block, item) in b.children.iter().zip(items(&b.children, level)) { flatten(Row { block, depth, level, item, inset, sides, frames: frames.clone(), ink }, out); }
+        let last = out.len() - 1;
+        for (i, row) in out.iter_mut().enumerate().skip(first) {
+            if let Some(f) = row.frames.iter_mut().find(|f| f.id == b.id) { f.ends = (i == first, i == last); }
+        }
+        return;
+    }
+    out.push(Row { sides, frames, ink, ..row });
+    if b.folded || !b.kind.nests() { return }
+    let Row { sides, frames, ink, .. } = &out[out.len() - 1];
+    let (sides, frames, ink) = (*sides, frames.clone(), *ink);
+    for (block, item) in b.children.iter().zip(items(&b.children, level)) { flatten(Row { block, depth, level, item, inset, sides, frames: frames.clone(), ink }, out); }
+}
+
+/// A paragraph of a table cell as it is measured and drawn: lists have their
+/// markers, and what is in an item comes after it, further in.
+pub(super) struct CellPara<'a> { pub block: &'a Block, pub style: RunStyle, pub marker: Option<String>, pub right: f32, pub frames: Vec<Frame> }
+
+pub(super) fn cell_paras(cell: &crate::model::TableCell) -> Vec<CellPara<'_>> {
+    let mut rows = vec![];
+    for (block, item) in cell.blocks.iter().zip(items(&cell.blocks, 0)) { flatten(Row::top(block, item), &mut rows); }
+    rows.into_iter().map(|row| { let style = row.style(); CellPara { block: row.block, style, marker: row.marker(), right: row.sides.1, frames: row.framed(style.indent, row.sides.1) } }).collect()
+}
+
+/// Room for a list marker (`•` / `1.` / `☐`) in px.
 pub const MARKER_W: f32 = 18.;
+
+/// What each further digit of a number adds to it.
+const DIGIT_W: f32 = 9.;
+
+/// What a numbered item shows, and the room its list keeps for the numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Item { pub n: u32, pub w: f32 }
+
+pub(super) fn is_numbered(b: &Block) -> bool { matches!(b.kind, BlockKind::Ordered { .. }) }
+
+/// The numbers of blocks that follow each other, as `core::ordered_number` and
+/// the exported files count them: items in a row count on, anything between
+/// them begins a new list. All in a row have room for the widest of them, so
+/// that their texts line up.
+pub(super) fn items(blocks: &[Block], level: usize) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(blocks.len());
+    for list in blocks.chunk_by(|a, b| is_numbered(a) && is_numbered(b)) {
+        let (from, mut n, mut w) = (out.len(), 0u32, MARKER_W);
+        for b in list {
+            if let BlockKind::Ordered { seq } = b.kind { n = seq.unwrap_or(n.saturating_add(1)); w = w.max(number_w(n, level)); }
+            out.push(Item { n, w });
+        }
+        for item in &mut out[from..] { item.w = w; }
+    }
+    out
+}
+
+/// Room for a number. Estimated: it has to be the same on every screen and in print.
+fn number_w(n: u32, level: usize) -> f32 {
+    if level.is_multiple_of(3) { return MARKER_W + DIGIT_W * n.checked_ilog10().unwrap_or(0) as f32 }
+    let letters: f32 = ordered_marker(n, level).chars().map(|c| match c { '.' => 0., 'i' | 'j' | 'l' => 4.5, 'm' | 'w' => 13., _ => DIGIT_W }).sum();
+    MARKER_W.max(MARKER_W - DIGIT_W + letters)
+}
 
 /// Where a paragraph's lines start, from the text column edge (制表位 are
 /// measured from there): (first line, the others). `style` is the chunk
 /// style (its indent already holds the left indent).
 pub fn tab_origins(b: &Block, style: &RunStyle) -> (f32, f32) {
-    let marker = if matches!(b.kind, BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. }) { MARKER_W } else { 0. };
-    let rest = style.indent + marker;
+    let rest = style.indent + style.marker;
     (rest + b.para.indent_first.max(0.), rest)
 }
 
-fn marker_for(kind: &BlockKind, counters: &mut [u32]) -> Option<String> {
+/// What stands before a block's first line.
+fn marker_for(kind: &BlockKind, n: u32, level: usize) -> Option<String> {
     match kind {
         BlockKind::Bullet => Some("•".into()),
         BlockKind::Todo { done } => Some(if *done { "☑".into() } else { "☐".into() }),
-        BlockKind::Ordered { seq } => {
-            let c = &mut counters[0];
-            *c += 1;
-            Some(format!("{}.", seq.unwrap_or(*c)))
-        }
+        BlockKind::Ordered { .. } => Some(ordered_marker(n, level)),
         _ => None,
     }
 }
 
 /// Fingerprint of everything pagination depends on.
-fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
+#[cfg(test)]
+pub(super) fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u64| {
         h ^= v;
@@ -412,32 +636,51 @@ fn atomic_h(block: &Block, container: f32, content_h: f32) -> f32 {
         BlockKind::File(_) => 44.,
         BlockKind::SubPageList => 44.,
         BlockKind::Countdown(_) => 44.,
+        // One with nothing in it.
+        BlockKind::Callout { .. } => BODY_LINE,
         _ => 24.,
     }
 }
 
 /// A chunk: the indivisible unit the flow places, possibly split into lines.
-#[derive(Clone, Debug)]
-struct Chunk {
-    id: BlockId,
-    style: RunStyle,
-    lines: Vec<Line>,
-    marker: Option<String>,
-    atomic: bool,
-    h: f32,
-    before: f32,
-    after: f32,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Chunk {
+    pub block: Block,
+    pub style: RunStyle,
+    pub lines: Vec<Line>,
+    pub marker: Option<String>,
+    pub atomic: bool,
+    pub h: f32,
+    pub before: f32,
+    pub after: f32,
     /// What stays of `before` at a page top (a 段落边框's room).
-    top: f32,
+    pub top: f32,
     /// Forces a page break instead of drawing.
-    page_break: bool,
-    /// task-30: an image's text wrap — `Some` overlays it on the flow.
-    wrap: Option<crate::model::ImageWrap>,
-    x: f32,
-    align: Align,
-    indent_first: f32,
-    indent_right: f32,
+    pub page_break: bool,
+    /// task-30: text wrap — `Some` overlays it on the flow.
+    pub float: Option<Float>,
+    pub x: f32,
+    pub align: Align,
+    pub indent_first: f32,
+    pub indent_right: f32,
+    pub cuts: Cuts,
+    pub frames: Vec<Frame>,
 }
+
+impl Chunk {
+    /// A heading goes to the next page with the line it introduces.
+    pub fn looks_ahead(&self) -> bool { !self.atomic && self.style.size > BODY_SIZE }
+
+    /// What every placement of it has.
+    pub fn placed(&self) -> Placed {
+        Placed { id: self.block.id, style: self.style, lines: vec![], y: 0., x: self.x, marker: None, atomic: false, overlay: false, h: 0., continued: false, align: self.align, indent_first: self.indent_first, indent_right: self.indent_right, part: None, again: false, frames: self.frames.clone() }
+    }
+}
+
+/// A picture or shape text wraps around: its offset from where it is anchored
+/// and the width it takes from the lines beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Float { pub wrap: crate::model::ImageWrap, pub at: (f32, f32), pub w: f32 }
 
 /// An index block's height: its lines in `columns` columns.
 pub fn index_h(lines: usize, xml: &str) -> f32 {
@@ -453,82 +696,394 @@ pub const TOC_PAD: f32 = 12.;
 
 /// What the generated blocks print: how many headings of each level, and
 /// how many lines an index has.
-#[derive(Clone, Copy, Default)]
-struct Generated { headings: [usize; 9], index_lines: usize }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Generated { pub headings: [usize; 9], pub index_lines: usize }
+
+/// What a layout looks for in a block and the ones below it.
+pub(super) mod has {
+    pub const SECTION: u8 = 1;
+    /// Equations, whose numbers go on through the document.
+    pub const EQUATION: u8 = 2;
+    pub const NOTE: u8 = 4;
+    pub const HEADING: u8 = 8;
+    /// A 目录 or an 索引: as tall as the headings or entries of the document make it.
+    pub const GENERATED: u8 = 16;
+    /// A picture without a size of its own: its file's, which may come and go.
+    pub const PICTURE: u8 = 32;
+    pub const ENTRY: u8 = 64;
+    /// It is a numbered item itself.
+    pub const NUMBER: u8 = 128;
+}
+
+/// `f` for `b` and every block below it, table cells last.
+pub(super) fn each_below<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Block)) {
+    f(b);
+    for c in &b.children { each_below(c, f); }
+    if let BlockKind::Table(t) = &b.kind { t.rows.iter().flatten().flat_map(|c| &c.blocks).for_each(|c| each_below(c, f)); }
+}
+
+/// What there is in a top-level block (see `has`).
+pub(super) fn contents(b: &Block) -> u8 {
+    let mut out = if is_numbered(b) { has::NUMBER } else { 0 };
+    each_below(b, &mut |b| {
+        out |= match &b.kind {
+            BlockKind::Section { .. } => has::SECTION,
+            BlockKind::Heading { .. } => has::HEADING,
+            BlockKind::Raw { tag, .. } if tag == pureoffice_core::toc::TAG || tag == pureoffice_core::index::TAG => has::GENERATED,
+            BlockKind::Image { width, height, .. } if width.is_none() || height.is_none() => has::PICTURE,
+            _ => 0,
+        };
+        for r in &b.text.runs {
+            out |= match r.marks.inline.as_ref().map(|o| &o.kind) { Some(crate::model::InlineKind::Equation(_)) => has::EQUATION, Some(crate::model::InlineKind::Note(_)) => has::NOTE, _ => 0 };
+            if r.marks.ext.as_deref().is_some_and(|e| e.index.is_some()) { out |= has::ENTRY; }
+        }
+    });
+    out
+}
+
+/// A top-level block measured for a column: all that placing it on pages
+/// takes, whatever comes before it.
+#[derive(Clone, Debug)]
+pub struct Laid {
+    /// Its number, if it is a numbered item.
+    pub(super) item: Item,
+    /// The column's width and the page's height it is measured for.
+    pub(super) room: (f32, f32),
+    pub(super) chunks: Vec<Chunk>,
+    pub(super) inlines: Vec<(BlockId, Vec<Line>)>,
+    /// The rows of the tables, and one for a picture or another box in a cell.
+    pub(super) table_rows: Vec<(BlockId, Vec<f32>)>,
+    /// Those boxes, with the room they are measured for.
+    boxes: Vec<(Block, f32, f32)>,
+    pub(super) notes: Vec<super::notes::Note>,
+    /// The first number of the equations and of the footnotes in it, by paragraph.
+    pub(super) numbers: [Vec<(BlockId, u32)>; 2],
+    measured: Vec<Measured>,
+}
+
+impl Laid {
+    /// Whether it goes on the same pages in the same way.
+    pub(super) fn goes_like(&self, old: &Laid) -> bool {
+        self.chunks == old.chunks && self.inlines == old.inlines && self.table_rows == old.table_rows && self.notes == old.notes
+    }
+
+    /// The marker with another number that takes the same room.
+    pub(super) fn renumber(&mut self, item: Item) -> Option<String> {
+        self.item = item;
+        self.chunks[0].marker = marker_for(&self.chunks[0].block.kind, item.n, 0);
+        self.chunks[0].marker.clone()
+    }
+}
 
 /// 拼音指南: the room a paragraph's lines keep above the text, as a share
 /// of the font size.
 pub const RUBY_ROOM: f32 = 0.8;
 
-fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut [u32], generated: Generated) -> Vec<Chunk> {
-    let mut rows = vec![];
-    flatten(&doc.blocks, 0, &mut rows);
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let b = row.block;
-        if matches!(b.kind, BlockKind::Section { .. }) {
-            continue;
-        }
-        if matches!(b.kind, BlockKind::PageBreak) {
-            out.push(Chunk { id: b.id, style: RunStyle::new(BODY_SIZE, BODY_LINE, 0., 0.), lines: vec![], marker: None, atomic: true, h: 0., before: 0., after: 0., top: 0., page_break: true, wrap: None, x: 0., align: Align::Left, indent_first: 0., indent_right: 0. });
-            continue;
-        }
-        let mut style = run_style(&b.kind, row.depth);
-        // 段落属性 (M3): spaced before/after, line spacing and indents.
-        let para = b.para;
-        style.line = para.line_height(style.line);
-        if b.text.spans().any(|(_, m)| m.ext.as_deref().is_some_and(|e| e.ruby.is_some())) { style.line += style.size * RUBY_ROOM; }
-        style.before += para.space_before;
-        style.after += para.space_after;
-        // 段落边框 sit in room of their own above and below the text.
-        let top = b.ext.as_ref().and_then(|e| e.borders.as_ref()).map_or(0., |bd| { let (t, bt) = super::page_deco::para_border_room(bd); style.before += t; style.after += bt; t });
-        style.indent += para.indent_left.max(0.);
-        let marker = marker_for(&b.kind, counters);
-        let marker_w = if marker.is_some() { MARKER_W } else { 0. };
-        // 首行缩进 narrows every measured line (paint shifts only the first);
-        // 右缩进 narrows the column as a whole.
-        let right = para.indent_right.max(0.);
-        if !can_break(&b.kind) {
-            let mut lines = vec![];
-            let h = if let BlockKind::Raw { tag, xml } = &b.kind && tag == pureoffice_core::toc::TAG {
-                // 目录: a line per entry, its number as the range; a long one splits between pages.
-                let n = generated.headings[..pureoffice_core::toc::levels(xml) as usize].iter().sum::<usize>().max(1);
-                lines = (0..n).map(|i| Line { start: i, end: i + 1, h: TOC_LINE }).collect();
-                TOC_PAD + n as f32 * TOC_LINE
-            } else if let BlockKind::Raw { tag, xml } = &b.kind && tag == pureoffice_core::index::TAG {
-                index_h(generated.index_lines, xml)
-            } else {
-                atomic_h(b, (content_w - style.indent - right).max(8.), content_h)
-            };
-            out.push(Chunk {
-                id: b.id,
-                style,
-                lines,
-                marker,
-                atomic: true,
-                h,
-                before: style.before,
-                after: style.after,
-                top: 0.,
-                page_break: false,
-                wrap: match &b.kind {
-                    BlockKind::Image { wrap, .. } => *wrap,
-                    // task-35: a floating text box overlays like an image.
-                    BlockKind::TextBox(t) => t.wrap,
-                    _ => None,
-                },
-                x: style.indent,
-                align: b.align,
-                indent_first: 0.,
-                indent_right: right,
-            });
-            continue;
-        }
-        let lines = measure_paragraph(b, &style, (content_w - style.indent - marker_w - right - para.indent_first.max(0.)).max(8.), measure);
-        let h: f32 = lines.iter().map(|l| l.h_or(style.line)).sum();
-        out.push(Chunk { id: b.id, style, lines, marker, atomic: false, h, before: style.before, after: style.after, top, page_break: false, wrap: None, x: style.indent, align: b.align, indent_first: para.indent_first.max(0.), indent_right: right });
+/// The numbers equations and footnotes start with, by paragraph.
+pub type Numbers = rustc_hash::FxHashMap<BlockId, u32>;
+
+/// What has a box of its own in a table cell, as it has on the page.
+pub(super) fn is_box(kind: &BlockKind) -> bool { matches!(kind, BlockKind::Image { .. } | BlockKind::Chart(_) | BlockKind::TextBox(_) | BlockKind::Divider) }
+
+/// 修订行: how far left of the text the bar beside a changed paragraph, table or picture is.
+pub(super) const CHANGE_BAR: f32 = 12.;
+
+/// Whether anything in it waits to be accepted or rejected; of a table, whether rows or columns do.
+pub(super) fn revised(b: &Block) -> bool {
+    b.paragraph_mark.is_some() || b.paragraph_format_revision.is_some() || b.move_revision.is_some() || matches!(&b.kind, BlockKind::Table(t) if t.has_pending_revisions())
+        || b.text.runs.iter().any(|r| r.marks.tracked.is_some() || r.marks.format_revision.is_some())
+}
+
+/// The colour a table cell has while its row is new, or deleted.
+pub(super) fn row_tint(t: &crate::model::Table, r: usize) -> Option<gpui::Hsla> {
+    use crate::theme::{c, craft};
+    t.row_revisions.get(r)?.as_ref().map(|m| c(if m.kind == crate::model::TrackKind::Ins { craft::B100 } else { craft::R100 }))
+}
+
+/// The same for a line or 分页符, and the colour of the frame around a picture.
+pub(super) fn block_tint(b: &Block) -> Option<gpui::Hsla> {
+    use crate::theme::{c, craft};
+    let new = b.paragraph_mark.as_ref()?.kind == crate::model::TrackKind::Ins;
+    match b.kind {
+        BlockKind::Divider | BlockKind::PageBreak => Some(c(if new { craft::B100 } else { craft::R100 })),
+        BlockKind::Image { .. } => Some(c(if new { craft::B500 } else { craft::R500 })),
+        _ => None,
     }
+}
+
+/// Whether a cell's text goes down (竖排). With a table or a picture in it, it is drawn the other way.
+pub(super) fn goes_down(cell: &crate::model::TableCell) -> bool { cell.vertical && cell_paras(cell).iter().all(|p| !is_box(&p.block.kind) && !matches!(p.block.kind, BlockKind::Table(_))) }
+
+/// The lines of a text box in a column `width` wide.
+fn lay_box(b: &Block, width: f32, meter: &mut Meter) -> Option<Vec<Line>> {
+    let BlockKind::TextBox(t) = &b.kind else { return None };
+    if t.word_art.is_some() { return None }
+    let mut s = RunStyle::new(11., 14., 0., 0.);
+    s.line = b.para.line_height(s.line);
+    let w = t.w.unwrap_or(200.).min(width);
+    let inner = if matches!(t.shape, crate::model::BoxShape::Rect | crate::model::BoxShape::Ellipse | crate::model::BoxShape::Line) { w - 16. } else { let (l, _, r, _) = t.shape.text_inset(); w * (1. - l - r) - 12. };
+    Some(measure_paragraph(b, &s, inner.max(1.), meter))
+}
+
+/// Something in a table cell: how far down it is, how tall, and its lines if they stand one by one.
+pub(super) struct CellPart<'a> { pub para: CellPara<'a>, pub y: f32, pub h: f32, pub lines: Option<&'a [Line]> }
+
+/// Where everything in a cell `height` tall is.
+pub(super) fn cell_parts<'a, S: std::hash::BuildHasher>(cell: &'a crate::model::TableCell, height: f32, inlines: &'a std::collections::HashMap<BlockId, Vec<Line>, S>, table_rows: &'a std::collections::HashMap<BlockId, Vec<f32>, S>) -> Vec<CellPart<'a>> {
+    let mut y = 2.;
+    let mut out: Vec<CellPart> = cell_paras(cell).into_iter().map(|para| {
+        let room = cell_room(&para.frames);
+        y += room.0;
+        let (h, lines) = if let Some(rows) = table_rows.get(&para.block.id) { (rows.iter().sum::<f32>() + if matches!(para.block.kind, BlockKind::Table(_)) { CELL_TABLE_GAP } else { 0. }, None) } else {
+            let (lines, line) = (inlines.get(&para.block.id).map_or(&[][..], |l| l), para.block.para.line_height(para.style.line));
+            let n = cell_rich_child_count(para.block, Some(lines));
+            (lines.iter().map(|l| l.h_or(line)).sum::<f32>() + CELL_RICH_GAP * n.saturating_sub(1) as f32, (n == lines.len()).then_some(lines))
+        };
+        let part = CellPart { para, y, h, lines };
+        y += h + room.1 + CELL_RICH_GAP;
+        part
+    }).collect();
+    let room = (height - y + CELL_RICH_GAP - 2.).max(0.);
+    let down = match cell.valign.as_deref() { Some("middle") | Some("center") => room / 2., Some("bottom") => room, _ => 0. };
+    for p in &mut out { p.y += down; }
     out
+}
+
+/// The frames in a cell whose text is `width` wide, from the cell's top.
+pub(super) fn cell_frames(parts: &[CellPart], width: f32) -> Vec<Drawn> {
+    drawn(parts.iter().map(|p| (Framed { frames: &p.para.frames, x: (p.para.style.indent, width - p.para.right), y: p.y, h: p.h }, true)))
+}
+
+impl CellPart<'_> {
+    /// What the frames that begin with it need above it.
+    pub fn above(&self) -> f32 { frame_room(&self.para.frames).0 }
+
+    /// Its lines, or the one box it is: (how far down in the cell, how tall).
+    pub fn boxes(&self) -> impl Iterator<Item = (f32, f32)> {
+        let line = self.para.block.para.line_height(self.para.style.line);
+        let mut y = self.y;
+        let lines = self.lines.unwrap_or_default().iter().map(move |l| { let at = y; y += l.h_or(line) + CELL_RICH_GAP; (at, l.h_or(line)) });
+        lines.chain(self.lines.is_none().then_some((self.y, self.h)))
+    }
+
+    /// How far down in the cell the line with `offset` in it is.
+    pub fn line_at(&self, offset: usize) -> f32 {
+        let i = self.lines.map_or(0, |lines| lines.iter().rposition(|l| l.start <= offset).unwrap_or(0));
+        self.boxes().nth(i).map_or(self.y, |b| b.0)
+    }
+}
+
+/// Where a table can go on on the next page. Its rows stay whole; one that is
+/// taller than a page goes on after any line that ends no lower than the ones beside it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Cuts {
+    /// How far down, the end of the table last. No two are further apart than a page has room for.
+    pub at: Vec<f32>,
+    /// How tall the heading rows are, if they are shown again on every page.
+    pub head: f32,
+    /// How far down each note of the block is referred to.
+    pub notes: Vec<f32>,
+}
+
+/// What of a table that begins `top` down is not to be cut, in rows no taller than `most` or else in lines.
+fn solid(t: &crate::model::Table, id: BlockId, top: f32, most: f32, inlines: &rustc_hash::FxHashMap<BlockId, Vec<Line>>, table_rows: &rustc_hash::FxHashMap<BlockId, Vec<f32>>, out: &mut Vec<(f32, f32)>) {
+    let Some(heights) = table_rows.get(&id) else { return };
+    let mut y = top;
+    for (r, (row, &h)) in t.rows.iter().zip(heights).enumerate() {
+        let whole = h <= most;
+        if whole { out.push((y, y + h)); }
+        for cell in row.iter().filter(|c| !c.is_covered() && (!whole || c.rowspan > 1)) {
+            let tall = heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum();
+            if goes_down(cell) { out.push((y, y + tall)); continue }
+            for part in cell_parts(cell, tall, inlines, table_rows) {
+                if let BlockKind::Table(t) = &part.para.block.kind { solid(t, part.para.block.id, y + part.y, most, inlines, table_rows, out); continue }
+                // What is close to the top of the row begins with it.
+                out.extend(part.boxes().map(|(at, h)| (if at < 4. { y } else { y + at }, y + at + h)));
+            }
+        }
+        y += h;
+    }
+}
+
+fn cuts(t: &crate::model::Table, id: BlockId, page: f32, inlines: &rustc_hash::FxHashMap<BlockId, Vec<Line>>, table_rows: &rustc_hash::FxHashMap<BlockId, Vec<f32>>) -> Cuts {
+    let Some(heights) = table_rows.get(&id) else { return Cuts::default() };
+    let end: f32 = heights.iter().sum();
+    let mut head: f32 = heights.iter().take(t.header_rows).sum();
+    if t.header_rows >= heights.len() || head > page / 3. { head = 0.; }
+    let mut boxes = vec![];
+    solid(t, id, 0., page - head, inlines, table_rows, &mut boxes);
+    boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A cut goes where everything above has ended when the next thing begins.
+    let (mut at, mut low) = (vec![], 0f32);
+    for (from, to) in boxes {
+        if from > low - 0.01 && from > head + 0.01 && at.last().is_none_or(|last| from > last + 0.01) { at.push(from); }
+        low = low.max(to);
+    }
+    at.push(end);
+    // Something taller than a page is cut wherever that ends.
+    let (mut all, mut last) = (vec![], 0f32);
+    for y in at {
+        let room = |last: f32| (page - if last > 0. { head } else { 0. }).max(1.);
+        while y - last > room(last) + 0.01 { last += room(last); all.push(last); }
+        all.push(y);
+        last = y;
+    }
+    Cuts { at: all, head, notes: vec![] }
+}
+
+/// How far down in a table each of `notes` is referred to.
+fn note_places(t: &crate::model::Table, id: BlockId, top: f32, notes: &[super::notes::Note], inlines: &rustc_hash::FxHashMap<BlockId, Vec<Line>>, table_rows: &rustc_hash::FxHashMap<BlockId, Vec<f32>>, out: &mut [f32]) {
+    let Some(heights) = table_rows.get(&id) else { return };
+    let mut y = top;
+    for (r, (row, h)) in t.rows.iter().zip(heights).enumerate() {
+        for cell in row.iter().filter(|c| !c.is_covered()) {
+            for part in cell_parts(cell, heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum(), inlines, table_rows) {
+                if let BlockKind::Table(t) = &part.para.block.kind { note_places(t, part.para.block.id, y + part.y, notes, inlines, table_rows, out); continue }
+                for (n, at) in notes.iter().zip(&mut *out).filter(|(n, _)| n.pos.block == part.para.block.id) { *at = y + part.line_at(n.pos.offset); }
+            }
+        }
+        y += h;
+    }
+}
+
+/// Measure a table `width` wide on pages with `page` of room, with everything
+/// in its cells. Returns how tall its rows are together.
+fn lay_table(id: BlockId, t: &crate::model::Table, (width, page): (f32, f32), meter: &mut Meter, inlines: &mut rustc_hash::FxHashMap<BlockId, Vec<Line>>, laid: &mut Laid) -> f32 {
+    let total = t.col_widths.iter().sum::<f32>().max(1.);
+    let (mut heights, mut spans) = (vec![26f32; t.rows.len()], vec![]);
+    for (r, row) in t.rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate().filter(|(_, c)| !c.is_covered()) {
+            let w = (width * t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>() / total - CELL_PAD).max(1.);
+            let (mut h, mut children) = (4., 0);
+            for CellPara { block, mut style, right, frames, .. } in cell_paras(cell) {
+                let w = (w - style.indent - style.marker - right).max(1.);
+                let room = cell_room(&frames);
+                h += room.0 + room.1;
+                if let BlockKind::Table(t) = &block.kind { h += lay_table(block.id, t, (w, page), meter, inlines, laid) + CELL_TABLE_GAP; children += 1; continue }
+                if is_box(&block.kind) {
+                    let room = (page - 12.).max(images::MIN);
+                    let mut tall = atomic_h(block, w, room);
+                    if let Some(lines) = lay_box(block, w, meter) { tall = tall.max(lines.iter().map(|l| l.h_or(14.)).sum::<f32>() + 8.); inlines.insert(block.id, lines); }
+                    laid.table_rows.push((block.id, vec![tall]));
+                    laid.boxes.push((block.clone(), w, room));
+                    h += tall; children += 1; continue
+                }
+                style.line = block.para.line_height(style.line);
+                let lines = measure_paragraph(block, &style, w, meter);
+                h += lines.iter().map(|l| l.h_or(style.line)).sum::<f32>();
+                children += cell_rich_child_count(block, Some(&lines));
+                inlines.insert(block.id, lines);
+            }
+            h += CELL_RICH_GAP * children.saturating_sub(1) as f32;
+            if goes_down(cell) { h = super::vertical::cell_height(cell, w, h); }
+            spans.push((r, cell.rowspan.max(1) as usize, h));
+        }
+    }
+    for (r, span, h) in spans {
+        let end = (r + span).min(heights.len());
+        if end <= r { continue }
+        let extra = (h - heights[r..end].iter().sum::<f32>()).max(0.) / (end - r) as f32;
+        for row in &mut heights[r..end] { *row += extra; }
+    }
+    let h = heights.iter().sum();
+    laid.table_rows.push((id, heights));
+    h
+}
+
+/// Measure a top-level block (`item` of the list it is in, if it is one) for a
+/// column `content_w` wide on pages with `content_h` of room.
+pub(super) fn lay(top: &Block, item: Item, (content_w, content_h): (f32, f32), generated: Generated, [eq_nos, note_nos]: [&Numbers; 2], meter: &mut Meter) -> Laid {
+    let mut laid = Laid { item, room: (content_w, content_h), chunks: vec![], inlines: vec![], table_rows: vec![], boxes: vec![], notes: vec![], numbers: [vec![], vec![]], measured: vec![] };
+    if matches!(top.kind, BlockKind::Section { .. }) { return laid }
+    let mut inlines = rustc_hash::FxHashMap::default();
+    each_below(top, &mut |b| if let Some(lines) = lay_box(b, content_w, meter) { inlines.insert(b.id, lines); });
+    let (mut rows, mut tables) = (vec![], vec![]);
+    flatten(Row::top(top, item), &mut rows);
+    for row in rows {
+        let mut c = chunk(&row, content_w, content_h, generated, meter);
+        if let BlockKind::Table(t) = &row.block.kind {
+            c.h = lay_table(c.block.id, t, ((content_w - c.x - c.indent_right).max(20.), content_h), meter, &mut inlines, &mut laid) + 4.;
+            let rows = laid.table_rows.iter().cloned().collect();
+            c.cuts = cuts(t, c.block.id, content_h, &inlines, &rows);
+            tables.push((laid.chunks.len(), rows));
+        }
+        if let Some(lines) = inlines.get(&row.block.id) { c.h = c.h.max(lines.iter().map(|l| l.h_or(14.)).sum::<f32>() + 8.); }
+        laid.chunks.push(c);
+    }
+    if contents(top) & (has::EQUATION | has::NOTE) != 0 {
+        each_below(top, &mut |b| {
+            for (numbers, of) in laid.numbers.iter_mut().zip([eq_nos, note_nos]) { numbers.extend(of.get(&b.id).map(|n| (b.id, *n))); }
+            super::notes::lay(b, note_nos.get(&b.id).copied().unwrap_or(1), content_w, &mut |b, s, w| meter.lines(b, s, w), &mut laid.notes);
+        });
+        for (i, rows) in tables.into_iter().filter(|_| !laid.notes.is_empty()) {
+            let c = &mut laid.chunks[i];
+            c.cuts.notes = vec![f32::NEG_INFINITY; laid.notes.len()];
+            if let BlockKind::Table(t) = &c.block.kind { note_places(t, c.block.id, 0., &laid.notes, &inlines, &rows, &mut c.cuts.notes); }
+        }
+    }
+    laid.inlines = inlines.into_iter().collect();
+    laid.measured = std::mem::take(&mut meter.done);
+    laid
+}
+
+/// How tall an atomic block is and what it takes from the lines beside it: what depends on a picture's file.
+fn atomic_size(b: &Block, x: f32, content_w: f32, content_h: f32) -> (f32, Option<Float>) {
+    let h = atomic_h(b, (content_w - x - b.para.indent_right.max(0.)).max(8.), content_h);
+    let float = match &b.kind {
+        BlockKind::Image { wrap, .. } => wrap.map(|wrap| Float { wrap, at: (0., 0.), w: images::block_w(b, content_w) }),
+        // task-35: a floating text box overlays like an image, at its posOffset
+        // from the column / anchor paragraph.
+        BlockKind::TextBox(t) => t.wrap.map(|wrap| Float { wrap, at: t.pos, w: t.w.unwrap_or(200.).min(content_w) }),
+        _ => None,
+    };
+    (h, float)
+}
+
+/// Whether the pictures in it still have the size they were laid out with.
+pub(super) fn pictures_fit(laid: &Laid) -> bool {
+    laid.chunks.iter().filter(|c| matches!(c.block.kind, BlockKind::Image { .. })).all(|c| atomic_size(&c.block, c.x, laid.room.0 - (c.indent_right - c.block.para.indent_right.max(0.)), laid.room.1) == (c.h, c.float))
+        && laid.boxes.iter().filter(|(b, ..)| matches!(b.kind, BlockKind::Image { .. })).all(|(b, w, h)| laid.table_rows.iter().any(|(id, rows)| *id == b.id && rows[0] == atomic_h(b, *w, *h)))
+}
+
+fn chunk(row: &Row, content_w: f32, content_h: f32, generated: Generated, meter: &mut Meter) -> Chunk {
+    let b = row.block;
+    if matches!(b.kind, BlockKind::PageBreak) {
+        return Chunk { block: b.clone(), style: RunStyle::new(BODY_SIZE, BODY_LINE, 0., 0.), lines: vec![], marker: None, atomic: true, h: 0., before: 0., after: 0., top: 0., page_break: true, float: None, x: 0., align: Align::Left, indent_first: 0., indent_right: 0., cuts: Cuts::default(), frames: vec![] };
+    }
+    let mut style = row.style();
+    // 段落属性 (M3): spaced before/after, line spacing and indents.
+    let para = b.para;
+    style.line = para.line_height(style.line);
+    if b.text.spans().any(|(_, m)| m.ext.as_deref().is_some_and(|e| e.ruby.is_some())) { style.line += style.size * RUBY_ROOM; }
+    style.before += para.space_before;
+    style.after += para.space_after;
+    // 段落边框 sit in room of their own above and below the text.
+    let top = b.ext.as_ref().and_then(|e| e.borders.as_ref()).map_or(0., |bd| { let (t, bt) = super::page_deco::para_border_room(bd); style.before += t; style.after += bt; t });
+    style.indent += para.indent_left.max(0.);
+    let marker = row.marker();
+    // 首行缩进 narrows every measured line (paint shifts only the first);
+    // 右缩进 narrows the column as a whole.
+    let right = para.indent_right.max(0.) + row.sides.1;
+    let frames = row.framed(style.indent, right);
+    let room = frame_room(&frames);
+    style.before += room.0;
+    style.after += room.1;
+    if !can_break(&b.kind) {
+        let mut lines = vec![];
+        let (mut h, float) = atomic_size(b, style.indent, content_w - row.sides.1, content_h);
+        if let BlockKind::Raw { tag, xml } = &b.kind && tag == pureoffice_core::toc::TAG {
+            // 目录: a line per entry, its number as the range; a long one splits between pages.
+            let n = generated.headings[..pureoffice_core::toc::levels(xml) as usize].iter().sum::<usize>().max(1);
+            lines = (0..n).map(|i| Line { start: i, end: i + 1, h: TOC_LINE }).collect();
+            h = TOC_PAD + n as f32 * TOC_LINE;
+        } else if let BlockKind::Raw { tag, xml } = &b.kind && tag == pureoffice_core::index::TAG {
+            h = index_h(generated.index_lines, xml);
+        }
+        return Chunk { block: b.clone(), style, lines, marker, atomic: true, h, before: style.before, after: style.after, top: 0., page_break: false, float, x: style.indent, align: b.align, indent_first: 0., indent_right: right, cuts: Cuts::default(), frames };
+    }
+    let lines = measure_paragraph(b, &style, (content_w - style.indent - style.marker - right - para.indent_first.max(0.)).max(8.), meter);
+    let h: f32 = lines.iter().map(|l| l.h_or(style.line)).sum();
+    Chunk { block: b.clone(), style, lines, marker, atomic: false, h, before: style.before, after: style.after, top, page_break: false, float: None, x: style.indent, align: b.align, indent_first: para.indent_first.max(0.), indent_right: right, cuts: Cuts::default(), frames }
 }
 
 /// How a block is broken into lines: the writer passes GPUI text shaping,
@@ -553,23 +1108,23 @@ pub fn drop_cap(b: &Block, style: &RunStyle) -> Option<DropGeom> {
     Some(DropGeom { len: g.len(), lines, size, w: if d.margin { 0. } else { w }, margin: d.margin })
 }
 
-fn measure_paragraph(block: &Block, style: &RunStyle, width: f32, measure: Measure) -> Vec<Line> {
+pub(super) fn measure_paragraph(block: &Block, style: &RunStyle, width: f32, meter: &mut Meter) -> Vec<Line> {
     // 首字下沉: the letter leaves the text; the first rows are narrower.
     if let Some(cap) = drop_cap(block, style) {
         let part = |from: usize| { let mut t = Block::new(block.kind.clone(), block.text.slice(from..block.text.len())); t.id = block.id; t.para = block.para; t };
         let shift = |mut ls: Vec<Line>, by: usize| { for l in &mut ls { l.start += by; l.end += by; } ls };
-        let mut lines = shift(measure(&part(cap.len), style, (width - cap.w).max(8.)), cap.len);
+        let mut lines = shift(meter.lines(&part(cap.len), style, (width - cap.w).max(8.)), cap.len);
         if lines.len() > cap.lines {
             let cut = lines[cap.lines - 1].end;
             lines.truncate(cap.lines);
-            lines.extend(shift(measure(&part(cut), style, width), cut));
+            lines.extend(shift(meter.lines(&part(cut), style, width), cut));
         }
         let have: f32 = lines.iter().take(cap.lines).map(|l| l.h_or(style.line)).sum();
         let need = style.line * cap.lines as f32;
         if have < need && let Some(last) = lines.last_mut() { last.h = last.h_or(style.line) + need - have; }
         return lines;
     }
-    let mut lines = measure(block, style, width);
+    let mut lines = meter.lines(block, style, width);
     if matches!(block.para.absolute_line_spacing, Some(crate::model::AbsoluteLineSpacing::Exact(_))) {
         for line in &mut lines { line.h = style.line; }
     }
@@ -577,6 +1132,12 @@ fn measure_paragraph(block: &Block, style: &RunStyle, width: f32, measure: Measu
 }
 
 pub(super) const CELL_RICH_GAP:f32=1.;
+
+/// What a cell keeps free left and right of its text.
+pub(super) const CELL_PAD: f32 = 12.;
+
+/// Room under a table in a cell, which keeps its last line off the cell's.
+pub(super) const CELL_TABLE_GAP: f32 = 4.;
 
 pub(super) fn cell_equation_source(marks:&crate::model::Marks)->Option<&str> {
     match marks.inline.as_ref().map(|inline|&inline.kind) {Some(crate::model::InlineKind::Equation(src))=>Some(src),_=>None}
@@ -586,459 +1147,12 @@ pub(super) fn cell_rich_child_count(block:&Block,lines:Option<&[Line]>)->usize {
     if block.text.spans().any(|(_,marks)|cell_equation_source(marks).is_some()) {1} else {lines.map_or(1,|lines|lines.len())}
 }
 
-struct SectionSegment {
-    blocks: Vec<Block>,
-    setup: PageSetup,
-    section_id: Option<BlockId>,
-    section_start: SectionBreak,
-}
-
-struct SectionFlow {
-    blocks: Vec<Block>,
-    setup: PageSetup,
-    section_targets: Vec<Option<BlockId>>,
-    section_ends: Vec<(BlockId, Option<BlockId>)>,
-    owners: std::collections::HashMap<BlockId, Option<BlockId>>,
-    setups: std::collections::HashMap<Option<BlockId>, PageSetup>,
-    last_section_id: Option<BlockId>,
-}
-
-fn collect_section_owners(block: &Block, owner: Option<BlockId>, owners: &mut std::collections::HashMap<BlockId, Option<BlockId>>) {
-    owners.insert(block.id, owner);
-    for child in &block.children { collect_section_owners(child, owner, owners); }
-    if let BlockKind::Table(table) = &block.kind {
-        for cell in table.rows.iter().flatten() {
-            for child in &cell.blocks { collect_section_owners(child, owner, owners); }
-        }
-    }
-}
-
-fn same_page_geometry(a: &PageSetup, b: &PageSetup) -> bool {
-    // 分栏 is page geometry here: a continuous break that changes the
-    // column count starts a new page.
-    a.size_px() == b.size_px() && a.margins == b.margins && a.columns == b.columns
-}
-
-impl SectionFlow {
-    fn new(setup: PageSetup, segment: SectionSegment) -> Self {
-        let mut flow = Self {
-            blocks: vec![], setup, section_targets: vec![], section_ends: vec![],
-            owners: std::collections::HashMap::new(), setups: std::collections::HashMap::new(),
-            last_section_id: None,
-        };
-        flow.push(segment);
-        flow
-    }
-
-    fn push(&mut self, segment: SectionSegment) {
-        let after = segment.blocks.last().map(|block| block.id).or_else(|| self.blocks.last().map(|block| block.id));
-        if let Some(id) = segment.section_id { self.section_ends.push((id, after)); }
-        self.section_targets.push(segment.section_id);
-        self.setups.insert(segment.section_id, segment.setup);
-        for block in &segment.blocks { collect_section_owners(block, segment.section_id, &mut self.owners); }
-        self.blocks.extend(segment.blocks);
-        self.last_section_id = segment.section_id;
-    }
-}
-
-fn page_has_block(page: &Page, id: BlockId) -> bool {
+pub(super) fn page_has_block(page: &Page, id: BlockId) -> bool {
     page.bands.iter().flat_map(|band| &band.placements).any(|placed| placed.id == id)
 }
 
-fn add_section_end(page: &mut Page, id: BlockId) {
-    if !page.section_ends.contains(&id) { page.section_ends.push(id); }
-    page.section_end = Some(id);
-}
-
-/// Flow `doc` into pages for `setup`.
-pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
-    let mut segments = vec![];
-    let mut blocks = vec![];
-    for block in &doc.blocks {
-        if let BlockKind::Section { setup, .. } = &block.kind {
-            segments.push(SectionSegment { blocks: std::mem::take(&mut blocks), setup: (**setup).clone(), section_id: Some(block.id), section_start: setup.section_start });
-        } else {
-            blocks.push(block.clone());
-        }
-    }
-    segments.push(SectionSegment { blocks, setup: setup.clone(), section_id: None, section_start: setup.section_start });
-
-    let mut flows: Vec<SectionFlow> = vec![];
-    for segment in segments {
-        if let Some(previous) = flows.last_mut()
-            && segment.section_start == SectionBreak::Continuous
-            && same_page_geometry(&previous.setup, &segment.setup)
-        {
-            previous.push(segment);
-        } else {
-            flows.push(SectionFlow::new(segment.setup.clone(), segment));
-        }
-    }
-
-    let note_numbers = super::notes::note_numbers(doc);
-    let mut counters = vec![0];
-    let mut generated = Generated { index_lines: pureoffice_core::index::build(pureoffice_core::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))).len(), ..Default::default() };
-    doc.for_each_block(|b| {
-        if let BlockKind::Heading { level, .. } = b.kind { generated.headings[level.clamp(1, 9) as usize - 1] += 1; }
-    });
-    let mut pages = vec![];
-    let mut inlines = std::collections::HashMap::new();
-    let mut table_rows = std::collections::HashMap::new();
-    let mut endnotes = vec![];
-    for flow in flows {
-        if flow.blocks.is_empty() {
-            let owner = flow.section_targets.first().copied().unwrap_or(flow.last_section_id);
-            let mut page = Page {
-                setup: flow.setups.get(&owner).cloned().unwrap_or_else(|| flow.setup.clone()),
-                section_id: owner, section_targets: flow.section_targets.clone(),
-                content_w: flow.setup.content_w(), content_h: flow.setup.content_h(), ..Default::default()
-            };
-            for (id, _) in &flow.section_ends { add_section_end(&mut page, *id); }
-            pages.push(page);
-            continue;
-        }
-        let segment_doc = Document { blocks: flow.blocks, ..Default::default() };
-        let mut part = paginate_segment(&segment_doc, &flow.setup, &mut *measure, &note_numbers, &mut counters, generated, &mut endnotes);
-        for page in &mut part.pages {
-            let mut targets = vec![];
-            for placed in page.bands.iter().flat_map(|band| &band.placements) {
-                if let Some(owner) = flow.owners.get(&placed.id)
-                    && !targets.contains(owner)
-                {
-                    targets.push(*owner);
-                }
-            }
-            if targets.is_empty() {
-                for note in &page.notes {
-                    if let Some(owner) = flow.owners.get(&note.pos.block)
-                        && !targets.contains(owner)
-                    {
-                        targets.push(*owner);
-                    }
-                }
-            }
-            if targets.is_empty() { targets = flow.section_targets.clone(); }
-            let owner = targets.first().copied().unwrap_or(flow.last_section_id);
-            page.section_targets = targets;
-            page.section_id = owner;
-            if let Some(section_setup) = flow.setups.get(&owner) {
-                page.setup = section_setup.clone();
-                page.content_w = section_setup.content_w();
-                page.content_h = section_setup.content_h();
-            }
-        }
-        for (id, after) in &flow.section_ends {
-            let page_ix = after.and_then(|block_id| part.pages.iter().rposition(|page| page_has_block(page, block_id)))
-                .unwrap_or_else(|| if after.is_none() { 0 } else { part.pages.len().saturating_sub(1) });
-            if let Some(page) = part.pages.get_mut(page_ix) { add_section_end(page, *id); }
-        }
-        pages.extend(part.pages);
-        inlines.extend(part.inlines);
-        table_rows.extend(part.table_rows);
-    }
-    let endnotes = super::notes::remeasure_endnotes(endnotes, setup.content_w(), &mut *measure);
-    super::notes::append_endnotes(&mut pages, endnotes, setup);
-    let mut seen_sections = std::collections::HashSet::new();
-    for page in &mut pages {
-        page.section_first = !seen_sections.contains(&page.section_id);
-        seen_sections.insert(page.section_id);
-        seen_sections.extend(page.section_targets.iter().copied());
-    }
-    let content_h = pages.iter().map(|p| p.content_h).fold(0f32, f32::max);
-    Pages { pages, content_h, fingerprint: fingerprint(doc, setup), inlines, table_rows }
-}
-
-fn paginate_segment(
-    doc: &Document,
-    setup: &PageSetup,
-    measure: Measure,
-    note_numbers: &rustc_hash::FxHashMap<BlockId, u32>,
-    counters: &mut [u32],
-    generated: Generated,
-    endnotes: &mut Vec<super::notes::Endnote>,
-) -> Pages {
-    let content_w = setup.content_w();
-    let content_h = setup.content_h();
-    // 分栏: each column is (x, width) inside the text area; blocks measure at
-    // the first column's width and remeasure in a column of another width.
-    let cols = setup.columns.as_ref().filter(|c| c.count > 1).map(|c| c.layout(content_w)).unwrap_or_else(|| vec![(0., content_w)]);
-    let full_w = content_w;
-    let content_w = cols[0].1;
-    let mut col = 0usize;
-    let mut inlines=std::collections::HashMap::new();let mut table_rows=std::collections::HashMap::new();
-    doc.for_each_block(|b|match &b.kind {
-        BlockKind::TextBox(t) if t.word_art.is_none()=>{let mut s=RunStyle::new(11.,14.,0.,0.);s.line=b.para.line_height(s.line);let w=t.w.unwrap_or(200.).min(content_w);let inner=if matches!(t.shape,crate::model::BoxShape::Rect|crate::model::BoxShape::Ellipse|crate::model::BoxShape::Line) {w-16.} else {let (l,_,r,_)=t.shape.text_inset();w*(1.-l-r)-12.};inlines.insert(b.id,measure_paragraph(b,&s,inner.max(1.),measure));},
-        BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let mut s=run_style(&block.kind,0);s.line=block.para.line_height(s.line);let lines=measure_paragraph(block,&s,w,measure);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let children=cell.blocks.iter().map(|block|cell_rich_child_count(block,inlines.get(&block.id).map(|lines|lines.as_slice()))).sum::<usize>();h+=CELL_RICH_GAP*children.saturating_sub(1) as f32;if cell.vertical {h=super::vertical::cell_height(cell,w,h);}let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
-    });
-    let mut list = chunks(doc, content_w, content_h, measure, counters, generated);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
-        if let Some(lines)=inlines.get(&c.id) {c.h=c.h.max(lines.iter().map(|l|l.h_or(14.)).sum::<f32>()+8.);}}
-    let mut notes=super::notes::Flow::new_with_numbers(doc,content_w,measure,note_numbers);
-    let mut pages: Vec<Page> = vec![];
-    let mut page = Page { setup: setup.clone(), content_w: full_w, content_h, ..Default::default() };
-    let mut y = 0f32;
-    let mut i = 0usize;
-    // task-30 环绕: the bottom y and reserved lane of 四周型/紧密型 floats on
-    // this page; text chunks below it take `indent_right += lane` and the
-    // band clears once `y` climbs past `float_y`.
-    let mut float_y = 0f32;
-    let mut float_w = 0f32;
-    // The wrap lane needs remeasured lines — find the block by id (the walk
-    // mirrors `flatten`'s order so every chunk id resolves).
-    fn find(blocks: &[Block], id: BlockId) -> Option<&Block> {
-        for b in blocks {
-            if b.id == id {
-                return Some(b);
-            }
-            if let BlockKind::Table(t) = &b.kind {
-                for row in &t.rows {
-                    for cell in row {
-                        if let Some(x) = find(&cell.blocks, id) {
-                            return Some(x);
-                        }
-                    }
-                }
-            }
-            if let Some(x) = find(&b.children, id) {
-                return Some(x);
-            }
-        }
-        None
-    }
-
-    // Next column, or the next page after the last column (`whole`: 分页符).
-    let ncols = cols.len();
-    let flush = |pages: &mut Vec<Page>, page: &mut Page, y: &mut f32, float_y: &mut f32, float_w: &mut f32, col: &mut usize, whole: bool| {
-        if !whole && *col + 1 < ncols {
-            *col += 1;
-        } else {
-            super::notes::finish_page(pages,std::mem::take(page));
-            *page = Page { setup: setup.clone(), content_w: full_w, content_h, ..Default::default() };
-            *col = 0;
-        }
-        *y = 0.;
-        *float_y = 0.;
-        *float_w = 0.;
-    };
-    // A placement moves into its column: the column's left edge shifts `x`
-    // and the rest of the text area becomes right indent.
-    let in_col = |mut placed: Placed, col: usize| {
-        let (cx, cw) = cols[col];
-        placed.x += cx;
-        placed.indent_right += full_w - cx - cw;
-        placed
-    };
-
-    while i < list.len() {
-        let c = &list[i];
-        if c.page_break {
-            if y > 0. || !page.bands.is_empty() {
-                flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, true);
-            }
-            i += 1;
-            continue;
-        }
-        // Keep-with-next: a heading stays with the first line it introduces.
-        if !c.atomic
-            && matches!(c.style.size, s if s > BODY_SIZE)
-            && y > 0.
-            && let Some(next) = list.get(i + 1)
-        {
-            let next_line = next.lines.first().map_or(next.style.line, |l| l.h_or(next.style.line));
-            let need = c.before + c.h + c.after + next.before.max(0.) + next_line;
-            if y + need + super::notes::height(&page) > content_h && page.used > 0. {
-                flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false);
-            }
-        }
-        let before = if y == 0. { c.top } else { c.before };
-        let avail = content_h - y - before;
-        if c.atomic && !c.lines.is_empty() {
-            let mut from = 0;
-            while from < c.lines.len() {
-                let before = if from > 0 { 0. } else if y == 0. { c.top } else { c.before };
-                let room = content_h - y - before - super::notes::height(&page) - TOC_PAD;
-                let n = (room / TOC_LINE + 0.001).floor().max(0.) as usize;
-                if n == 0 && y > 0. {
-                    flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false);
-                    continue;
-                }
-                let to = (from + n.max(1)).min(c.lines.len());
-                let h = TOC_PAD + (to - from) as f32 * TOC_LINE;
-                let placed = Placed {
-                    id: c.id, style: c.style, lines: c.lines[from..to].to_vec(), y: y + before, x: c.x,
-                    marker: None, atomic: true, overlay: false, h,
-                    continued: from > 0, align: c.align, indent_first: 0., indent_right: c.indent_right,
-                };
-                push_placed(&mut page, in_col(placed, col));
-                y += before + h + c.after;
-                from = to;
-                if from < c.lines.len() { flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false); }
-            }
-            i += 1;
-            continue;
-        }
-        if c.atomic {
-            let refs=find(&doc.blocks,c.id).map(|b|notes.atomic_refs(b)).unwrap_or_default();
-            let added=notes.height(&refs);
-            let reserve=if added>0.&&added+super::notes::GAP+c.h>content_h {notes.first_height(&refs)} else {added};
-            let note_h=super::notes::height(&page)+reserve;
-            let note_h=note_h+if page.notes.is_empty()&&note_h>0. {super::notes::GAP} else {0.};
-            // 环绕 (task-30): the float anchors here and takes no flow height;
-            // 四周型/紧密型 also reserve the right lane until their bottom.
-            if c.wrap.is_some() {
-                // 形状: a floating shape sits at its posOffset from the column / anchor paragraph.
-                let off = find(&doc.blocks, c.id).and_then(|b| match &b.kind { BlockKind::TextBox(t) => Some(t.pos), _ => None }).unwrap_or((0., 0.));
-                let placed = Placed {
-                    id: c.id, style: c.style, lines: vec![], y: y + before + off.1, x: c.x + off.0,
-                    marker: c.marker.clone(), atomic: true, overlay: true, h: c.h,
-                    continued: false, align: c.align, indent_first: c.indent_first, indent_right: c.indent_right,
-                };
-                let top = placed.y;
-                notes.accept(&refs,&mut page);
-                push_placed(&mut page, in_col(placed, col));
-                if matches!(c.wrap, Some(crate::model::ImageWrap::Square) | Some(crate::model::ImageWrap::Tight)) {
-                    let w = find(&doc.blocks, c.id)
-                        .map(|b| match &b.kind {
-                            BlockKind::TextBox(t) => t.w.unwrap_or(200.).min(content_w),
-                            _ => images::block_w(b, content_w),
-                        })
-                        .unwrap_or(c.h);
-                    float_y = top + c.h;
-                    float_w = w + 8.;
-                }
-                i += 1;
-                continue;
-            }
-            if c.h + before + note_h > avail && y > 0. {
-                flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false);
-                continue;
-            }
-            let placed = Placed {
-                id: c.id,
-                style: c.style,
-                lines: vec![],
-                y: y + before,
-                x: c.x,
-                marker: c.marker.clone(),
-                atomic: true,
-                overlay: false,
-                h: c.h,
-                continued: false,
-                align: c.align,
-                indent_first: c.indent_first,
-                indent_right: c.indent_right,
-            };
-            notes.accept(&refs,&mut page);
-            push_placed(&mut page, in_col(placed, col));
-            y += before + c.h + if c.h + before > content_h { 0. } else { c.after };
-            i += 1;
-            continue;
-        }
-        // Split by whole lines. A tail that starts a page drops its space
-        // before (before must be recomputed after every flush).
-        // task-30: while a 环绕 float band is live the column loses `float_w`
-        // on the right; the whole chunk remeasures at the narrowed width.
-        let mut indent_right = c.indent_right;
-        let mut lines: Vec<Line> = c.lines.clone();
-        let marker_w = if c.marker.is_some() { MARKER_W } else { 0. };
-        let narrowed = float_w > 0. && float_y > y;
-        let mut measured_w = cols[col].1;
-        if (narrowed || (measured_w - content_w).abs() > 0.5)
-            && let Some(b) = find(&doc.blocks, c.id)
-        {
-            if narrowed { indent_right += float_w; }
-            lines = measure_paragraph(b, &c.style, (measured_w - c.x - marker_w - c.indent_right - c.indent_first - if narrowed { float_w } else { 0. }).max(8.), measure);
-        }
-        // A paragraph running on into a column of another width rewraps its tail.
-        let rewrap = |lines: &mut Vec<Line>, line_ix: &mut usize, measured_w: &mut f32, col: usize, measure: Measure| {
-            let w = cols[col].1;
-            if (w - *measured_w).abs() <= 0.5 || *line_ix >= lines.len() { return; }
-            let Some(b) = find(&doc.blocks, c.id) else { return };
-            let from = lines[*line_ix].start;
-            let mut tail = b.clone();
-            tail.text = b.text.slice(from..b.text.text.len());
-            let mut next = measure_paragraph(&tail, &c.style, (w - c.x - marker_w - c.indent_right - c.indent_first).max(8.), measure);
-            for l in &mut next { l.start += from; l.end += from; }
-            lines.truncate(*line_ix);
-            lines.extend(next);
-            *measured_w = w;
-        };
-        let mut line_ix = 0usize;
-        let mut continued = false;
-        loop {
-            let before = if line_ix > 0 { 0. } else if y == 0. { c.top } else { c.before };
-            let avail = (content_h - y - before).max(0.);
-            // Rows have real heights (equations inflate theirs): take as many
-            // whole lines as fit, but always at least one on a fresh page.
-            let mut fit = 0usize;
-            let mut used = 0f32;
-            let mut refs=vec![];let mut note_h=super::notes::height(&page);
-            for l in &lines[line_ix..] {
-                let lh = l.h_or(c.style.line);
-                let next=notes.refs(c.id,l.start..l.end);let added=notes.height(&next);
-                let next_h=note_h+added+if note_h==0.&&added>0. {super::notes::GAP} else {0.};
-                // Notes too tall even for a fresh page can start here and continue.
-                let required=if added>0.&&added+super::notes::GAP+lh>content_h {
-                    note_h+notes.first_height(&next)+if note_h==0. {super::notes::GAP} else {0.}
-                } else {next_h};
-                if used + lh + required > avail + 0.01 {
-                    break;
-                }
-                refs.extend(next);note_h=next_h;
-                fit += 1;
-                used += lh;
-            }
-            if fit == 0 {
-                if y > 0. {
-                    flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false);
-                    rewrap(&mut lines, &mut line_ix, &mut measured_w, col, &mut *measure);
-                    continued = true;
-                    continue;
-                }
-                fit = 1; // a page shorter than one line still shows that line
-                refs=notes.refs(c.id,lines[line_ix].start..lines[line_ix].end);
-            }
-            let remain = lines.len() - line_ix;
-            let n = fit.min(remain);
-            let slice: Vec<Line> = lines[line_ix..line_ix + n].to_vec();
-            let slice_h: f32 = slice.iter().map(|l| l.h_or(c.style.line)).sum();
-            let last = line_ix + n >= lines.len();
-            let placed = Placed {
-                id: c.id,
-                style: c.style,
-                lines: slice,
-                y: y + before,
-                x: c.x,
-                marker: if line_ix == 0 { c.marker.clone() } else { None },
-                atomic: false,
-                h: slice_h,
-                continued,
-                overlay: false,
-                align: c.align,
-                indent_first: c.indent_first,
-                indent_right,
-            };
-            notes.accept(&refs,&mut page);
-            push_placed(&mut page, in_col(placed, col));
-            y += before + slice_h + if last { c.after } else { 0. };
-            line_ix += n;
-            if last {
-                break;
-            }
-            flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false);
-            rewrap(&mut lines, &mut line_ix, &mut measured_w, col, &mut *measure);
-            continued = true;
-        }
-        i += 1;
-    }
-    if y > 0. || !page.bands.is_empty() || pages.is_empty() {
-        super::notes::finish_page(&mut pages,page);
-    }
-    endnotes.extend(notes.take_endnotes());
-    Pages { pages, content_h, fingerprint: fingerprint(doc, setup),inlines,table_rows }
-}
-
 /// Append a placement, starting a new band at a page break or a big gap.
-fn push_placed(page: &mut Page, placed: Placed) {
+pub(super) fn push_placed(page: &mut Page, placed: Placed) {
     let start_new = page
         .bands
         .last()
@@ -1078,13 +1192,19 @@ pub fn all_lines(pages: &Pages) -> Vec<(BlockId, std::ops::Range<usize>)> {
 
 #[cfg(test)]
 mod tests {
+    fn chunks(doc: &Document, w: f32, h: f32, measure: Measure) -> Vec<Chunk> {
+        let none = Numbers::default();
+        let mut meter = Meter::new(measure);
+        doc.blocks.iter().zip(items(&doc.blocks, 0)).flat_map(|(b, item)| lay(b, item, (w, h), Generated::default(), [&none, &none], &mut meter).chunks).collect()
+    }
+
     fn rich_measure(b:&Block,s:&RunStyle,w:f32)->Vec<Line> {rich_lines(&b.text,s,w,&mut |text,_,size| (text.graphemes(true).count() as f32*size*0.55,size*0.8,size*0.2))}
 
     #[test]
     fn pr18_round4_0003_saved_body_keeps_its_22px_line_box() {
         let doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
         let reopened = crate::docx::import(&crate::docx::export(&doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
-        let parts = chunks(&reopened, 400., 600., &mut rich_measure, &mut [0; 32], Generated::default());
+        let parts = chunks(&reopened, 400., 600., &mut rich_measure);
         assert_eq!(parts[0].style.line, 22.); assert_eq!(parts[0].lines[0].h, 22.);
     }
 
@@ -1093,7 +1213,7 @@ mod tests {
         for spacing in [crate::model::AbsoluteLineSpacing::Exact(480), crate::model::AbsoluteLineSpacing::AtLeast(480)] {
             let mut block = Block::text("line"); block.para.absolute_line_spacing = Some(spacing);
             let document = Document { blocks: vec![block], ..Default::default() };
-            let parts = chunks(&document, 400., 600., &mut rich_measure, &mut [0; 32], Generated::default());
+            let parts = chunks(&document, 400., 600., &mut rich_measure);
             assert_eq!(parts[0].style.line, 32.); assert_eq!(parts[0].lines[0].h, 32.);
         }
     }
@@ -1172,11 +1292,11 @@ mod tests {
         ]);
         let pages = paginate_est(&doc, &PageSetup::default());
         assert!(pages.pages.len() > 2);
-        assert_eq!(pages.pages[0].setup, custom);
+        assert_eq!(*pages.pages[0].setup, custom);
         assert!(pages.pages[0].content_w < pages.pages.last().unwrap().content_w);
         assert!(pages.pages.iter().flat_map(|p| &p.bands).flat_map(|b| &b.placements).all(|p| p.id != doc.blocks[1].id));
         assert!(pages.pages.iter().any(|page| page.section_end == Some(doc.blocks[1].id)));
-        assert_eq!(pages.pages.last().unwrap().setup, PageSetup::default());
+        assert_eq!(*pages.pages.last().unwrap().setup, PageSetup::default());
 
         let mut next = PageSetup::default();
         next.custom_paper_mm = Some((190., 250.));
@@ -1187,11 +1307,11 @@ mod tests {
         ];
         let pages = paginate_est(&doc, &PageSetup::default());
         assert_eq!(pages.pages.len(), 3);
-        assert_eq!(pages.pages[0].setup, custom);
+        assert_eq!(*pages.pages[0].setup, custom);
         assert_eq!(pages.pages[0].section_end, Some(doc.blocks[0].id));
-        assert_eq!(pages.pages[1].setup, next);
+        assert_eq!(*pages.pages[1].setup, next);
         assert_eq!(pages.pages[1].section_end, Some(doc.blocks[1].id));
-        assert_eq!(pages.pages[2].setup, PageSetup::default());
+        assert_eq!(*pages.pages[2].setup, PageSetup::default());
     }
 
     #[test]
@@ -1202,7 +1322,7 @@ mod tests {
         let section_id = section.id;
         let same = doc(vec![para("before"), section, para("after")]);
         let mut continuous = PageSetup::default();
-        continuous.section_start = SectionBreak::Continuous;
+        continuous.section_start = crate::model::SectionBreak::Continuous;
         let pages = paginate_est(&same, &continuous);
         assert_eq!(pages.pages.len(), 1);
         assert_eq!(pages.pages[0].section_end, Some(section_id));
@@ -1219,7 +1339,7 @@ mod tests {
 
         let mut changed = PageSetup::default();
         changed.custom_paper_mm = Some((120., 180.));
-        changed.section_start = SectionBreak::Continuous;
+        changed.section_start = crate::model::SectionBreak::Continuous;
         let continuous_size_change = Block::new(BlockKind::Section {
             setup: Box::new(changed), raw: String::new(), source_hf_refs: None,
         }, RichText::default());
@@ -1240,7 +1360,7 @@ mod tests {
         let document = doc(blocks);
 
         let mut later_setup = PageSetup::default();
-        later_setup.section_start = SectionBreak::Continuous;
+        later_setup.section_start = crate::model::SectionBreak::Continuous;
         later_setup.header.text = "later header".into();
         let pages = paginate_est(&document, &later_setup);
 
@@ -1263,7 +1383,7 @@ mod tests {
         let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let opening_id = opening.id;
         let mut later_setup = PageSetup::default();
-        later_setup.section_start = SectionBreak::Continuous;
+        later_setup.section_start = crate::model::SectionBreak::Continuous;
         later_setup.header.text = "Later header".into();
         let later = Block::new(BlockKind::Section { setup: Box::new(later_setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
         let later_id = later.id;
@@ -1282,7 +1402,7 @@ mod tests {
             assert!(page.bands.iter().all(|band| band.placements.is_empty()));
             assert_eq!(page.section_id, Some(later_id));
             assert_eq!(page.section_targets, vec![Some(later_id)]);
-            assert_eq!(page.setup, later_setup);
+            assert_eq!(*page.setup, later_setup);
         }
     }
 
