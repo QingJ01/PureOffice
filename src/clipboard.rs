@@ -37,6 +37,9 @@ pub fn write(clip: Clip, cx: &mut App) {
         (_, Some(i)) => Some(ClipboardItem::new_image(i)),
         _ => None,
     };
+    // (In tests what was there before is gone too where this has no place for a picture.)
+    #[cfg(test)]
+    let item = item.or_else(|| Some(ClipboardItem::new_string(String::new())));
     if let Some(item) = item { cx.write_to_clipboard(item); }
     #[cfg(all(target_os = "macos", not(test)))]
     mac::add(mac::general(), &clip);
