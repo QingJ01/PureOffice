@@ -98,11 +98,11 @@ fn has_object(b: &Block) -> bool { block_has_inline_object(b) || b.children.iter
 
 /// Accept or reject what `pick` takes in `list`. None: a paragraph can't go into what
 /// follows it while that is new (or deleted) itself, or half of a move. `moved`: where text went, and how far into it.
-pub(super) fn settle(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(BlockId, Pos)>) -> Option<()> { settle_in(list, pick, accept, moved, false).map(|_| ()) }
+pub(super) fn settle(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(BlockId, Pos)>) -> Option<()> { settle_in(list, pick, accept, moved, None).map(|_| ()) }
 
 /// `on_after`: after the last of `list`, in an item or a quote, a paragraph follows that what is left of
-/// that one can go into: it is given back.
-fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(BlockId, Pos)>, on_after: bool) -> Option<Option<Block>> {
+/// that one can go into: it is given back. False: not one with a tick, see [`takes_tick`].
+fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(BlockId, Pos)>, on_after: Option<bool>) -> Option<Option<Block>> {
     let gone = |t: &Tracked| (t.kind == TrackKind::Del) == accept;
     let mut was = counts(list);
     let mut rest = None;
@@ -113,7 +113,7 @@ fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(
         if b.children.iter().any(|c| pick.hits(c)) {
             let last = i + 1 == list.len();
             let on = matches!(list[i].kind, BlockKind::Quote) || texty(&list[i]);
-            let on = on && if last { on_after } else { begins(&list[i + 1]) };
+            let on = if !on { None } else if last { on_after } else { first_paragraph(&mut list[i + 1]).map(|next| takes_tick(next, &gone)) };
             if let Some(b) = settle_in(&mut list[i].children, pick, accept, moved, on)? {
                 if list.get(i + 1).is_some_and(|next| next.move_revision.is_some()) { return None }
                 match list.get_mut(i + 1).and_then(first_paragraph) { Some(next) => prepend(next, b, moved), None => rest = Some(b) }
@@ -138,6 +138,16 @@ fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(
             // What follows it is the first item in it.
             let first = b.children.remove(0).into_data();
             moved.push((first.id, Pos::new(b.id, b.text.len())));
+            // The end that stays has the format, as below.
+            if first.paragraph_mark.is_none() {
+                let new = all_new(&b.text);
+                match (&mut b.kind, first.kind) {
+                    (BlockKind::Ordered { .. }, BlockKind::Ordered { .. }) => {}
+                    (BlockKind::Todo { done }, BlockKind::Todo { done: ticked }) => if new { *done = ticked; },
+                    (kind, first) => *kind = first,
+                }
+                (b.align, b.bg, b.para, b.ext, b.paragraph_format_revision) = (first.align, first.bg, first.para, first.ext, first.paragraph_format_revision);
+            }
             b.text.append(&first.text);
             b.paragraph_mark = first.paragraph_mark;
             b.children.splice(0..0, first.children);
@@ -153,7 +163,7 @@ fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(
             _ if let Some(first) = list[i].children.first() => if pending(first, &gone) { return None },
             Some(next) if next.move_revision.is_some() => return None,
             // A tick would be lost on the way.
-            Some(next) if matches!(list[i].kind, BlockKind::Todo { done: true }) && !matches!(next.kind, BlockKind::Todo { .. }) && next.paragraph_mark.as_ref().is_some_and(gone) => return None,
+            Some(next) if ticked(&list[i]) && texty(next) && !takes_tick(next, &gone) => return None,
             Some(next) if texty(next) => {
                 let next = list.remove(i + 1).into_data();
                 let b = &mut list[i];
@@ -177,10 +187,12 @@ fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(
             }
             Some(next) if pending(next, &gone) => return None,
             Some(next) if matches!(next.kind, BlockKind::Quote) && begins(next) => {
+                if ticked(&list[i]) && first_paragraph(&mut list[i + 1]).is_some_and(|next| !takes_tick(next, &gone)) { return None }
                 let b = list.remove(i);
                 if let Some(next) = first_paragraph(&mut list[i]) { prepend(next, b, moved); }
             }
-            None if on_after => {
+            None if on_after == Some(false) && rest.is_none() && ticked(&list[i]) => return None,
+            None if on_after.is_some() => {
                 let b = list.remove(i);
                 if let Some(next) = &mut rest { prepend(next, b, moved); } else { rest = Some(b); }
             }
@@ -201,6 +213,11 @@ fn first_paragraph(b: &mut Block) -> Option<&mut Block> {
     if matches!(b.kind, BlockKind::Quote) { return b.children.first_mut().and_then(first_paragraph) }
     texty(b).then_some(b)
 }
+
+fn ticked(b: &Block) -> bool { matches!(b.kind, BlockKind::Todo { done: true }) }
+
+/// A tick that goes into `b` is still there once the end of that one, which goes away too, is settled.
+fn takes_tick(b: &Block, gone: &impl Fn(&Tracked) -> bool) -> bool { matches!(b.kind, BlockKind::Todo { .. }) || !b.paragraph_mark.as_ref().is_some_and(gone) }
 
 fn begins(b: &Block) -> bool { if matches!(b.kind, BlockKind::Quote) { b.children.first().is_some_and(begins) } else { texty(b) } }
 
@@ -1075,6 +1092,40 @@ pub(super) mod tests {
                     }
                 }
             } } }
+        }
+    }
+
+    /// Whatever a paragraph goes through on its way back, it has the tick and the format it had.
+    #[test]
+    fn a_divided_paragraph_comes_back_with_its_tick_and_format() {
+        let new = |id: &str| format!("pmark=\"ins\" pmark-id=\"{id}\" pmark-author=\"Ada\" pmark-date=\"2026-02-03T04:0{id}:00Z\"");
+        let text = |id: &str, t: &str| format!("<span track=\"ins\" track-id=\"{id}\" track-author=\"Ada\" track-date=\"2026-02-03T04:0{id}:00Z\">{t}</span>");
+        for (x, want) in [
+            // The first part of a ticked one last in an item, in front of a heading that is new.
+            (format!("<ul><li {}><checkbox done=\"true\" {}>do</checkbox></li></ul><h2 {}>{}</h2><checkbox done=\"false\">ne</checkbox>", new("1"), new("2"), new("3"), text("3", "X")), "<checkbox done=\"true\">done</checkbox>"),
+            // The same in front of a quote.
+            (format!("<checkbox done=\"true\" {}>do</checkbox><blockquote><p {}>{}</p><checkbox done=\"false\">ne</checkbox></blockquote>", new("1"), new("2"), text("2", "X")), "<blockquote><checkbox done=\"true\">done</checkbox></blockquote>"),
+            // The last part in an item that is new.
+            (format!("<p {}>quo</p><ol><li seq=\"1\" {}>{}<p align=\"center\">ted</p></li></ol>", new("1"), new("2"), text("2", "X")), "<p align=\"center\">quoted</p>"),
+            (format!("<checkbox done=\"false\" {}>{}<checkbox done=\"true\">b</checkbox></checkbox>", new("1"), text("2", "X")), "<checkbox done=\"true\">b</checkbox>"),
+        ] {
+            let c = doc(&x);
+            let mut all = Core::new(c.doc.clone());
+            all.review_all(false);
+            assert_eq!(body(&all), want, "{x}");
+            // One by one, whichever comes first.
+            for first in 0..stops(&c).len() { for forward in [true, false] {
+                let mut one = Core::new(c.doc.clone());
+                one.review_target(&stops(&c)[first], false);
+                one.take_track_error();
+                for _ in 0..20 {
+                    let left = stops(&one);
+                    let next = if forward { left.iter().find(|t| Core::new(one.doc.clone()).review_target(t, false)) } else { left.iter().rev().find(|t| Core::new(one.doc.clone()).review_target(t, false)) };
+                    let Some(t) = next.cloned() else { break };
+                    one.review_target(&t, false);
+                }
+                assert_eq!(body(&one), want, "{first} {forward}: {x}");
+            } }
         }
     }
 }
