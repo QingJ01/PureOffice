@@ -6,6 +6,7 @@
 //! compile-clean 2026-11-09 (task-28 UI: 自动筛选 / 填充柄 / 条件格式 / 选择性粘贴)
 
 mod ribbon;
+mod scans;
 mod analysis;
 mod names;
 mod errors;
@@ -102,8 +103,7 @@ pub struct SheetView {
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
-    save_pending: bool,
-    save_fingerprint: Option<crate::save_conflict::FileFingerprint>,
+    saver: crate::saving::Saver,
     pub ribbon: crate::ribbon::RibbonState,
     pub zoom: f32,
     dragging: bool,
@@ -282,6 +282,8 @@ fn validation_issue(wb:&Workbook,sheet:u32,row:i32,column:i32,value:&str)->Optio
     })
 }
 
+/// Puts what was typed into the cell and evaluates; returns the warning of its
+/// 数据验证 rule.
 fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<Option<String>,String> {
     let value=normalized_cell_input(wb,sheet,row,column,text)?;
     let mut warning=None;
@@ -292,7 +294,7 @@ fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->R
             DvErrorStyle::Information=>warning=Some(format!("{}{}",crate::settings::tr("提示：","Note: "),message)),
         }
     }
-    wb.model.set_user_input(sheet,row,column,&value)?;
+    wb.evaluate_once(|w|w.model.set_user_input(sheet,row,column,&value))?;
     Ok(warning)
 }
 
@@ -432,9 +434,10 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, save_fingerprint:None, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, dv_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), comment_author: "Local Author".into(), hover_cell: None, show_comments: false, tab_menu: None, x: Default::default(), _subs: subs };
+        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, saver: Default::default(), ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, dv_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), comment_author: "Local Author".into(), hover_cell: None, show_comments: false, tab_menu: None, x: Default::default(), _subs: subs };
         v._subs.push(name_sub);
         v._subs.push(name_focus);
+        v.scans_of(cx.weak_entity());
         let (_, r, c) = v.wb.model.get_selected_cell();
         v.anchor = (r, c);
         v
@@ -582,7 +585,7 @@ impl SheetView {
                         self.dlg=Some(Dlg::ValidationAlert(validation_ui::ValidationAlert{sheet,row:r,column:c,value,message,warning:matches!(rule.error_style,DvErrorStyle::Warning)}));
                     } else {
                         match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
-                            Ok(warning) => { self.wb.auto_evaluate(); self.wb.grow_table_for(sheet, r, c); self.changed(cx); if let Some(warning)=warning {self.note=Some(warning.into());cx.notify();} }
+                            Ok(warning) => { self.wb.grow_table_for(sheet, r, c); self.changed(cx); if let Some(warning)=warning {self.note=Some(warning.into());cx.notify();} }
                             Err(e) => { self.note = Some(e.into()); cx.notify(); }
                         }
                     }
@@ -811,7 +814,7 @@ impl SheetView {
     pub fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
         if cut && self.refuse(Guard::Cells, cx) { return }
         if let Some(c) = self.wb.copy() {
-            crate::clipboard::write_text(c.csv.clone(), cx);
+            crate::clipboard::write(crate::clipboard::Clip { text: Some(c.csv.clone()), html: self.wb.copied_html(&c), ..Default::default() }, cx);
             self.clip = Some((c, cut));
         }
     }
@@ -823,12 +826,11 @@ impl SheetView {
             Some((c, cut)) => (Some(c.clone()), *cut),
             None => (None, false),
         };
-        match self.wb.paste(clip.as_ref(), &text, cut) {
+        match self.wb.evaluate_once(|w| w.paste(clip.as_ref(), &text, cut)) {
             Ok(()) => {
                 if cut {
                     self.clip = None;
                 }
-                self.wb.auto_evaluate();
                 self.changed(cx);
             }
             Err(e) => self.paste_failed(e, cx),
@@ -1020,11 +1022,8 @@ impl SheetView {
         let Some((clip, _)) = &self.clip else { return };
         let clip = clip.clone();
         let rows = if values { Some(&clip.vals) } else if formulas { Some(&clip.text) } else { None };
-        match self.wb.paste_part(&clip, rows, formats) {
-            Ok(()) => {
-                self.wb.auto_evaluate();
-                self.changed(cx)
-            }
+        match self.wb.evaluate_once(|w| w.paste_part(&clip, rows, formats)) {
+            Ok(()) => self.changed(cx),
             Err(e) => self.paste_failed(e, cx),
         }
     }
@@ -1032,11 +1031,8 @@ impl SheetView {
     /// 条件格式: add a rule over the selection and re-evaluate.
     pub fn cf_add(&mut self, rule: calc::cf_types::CfRuleInput, cx: &mut Context<Self>) {
         if self.refuse(Guard::Locked, cx) { return; }
-        match self.wb.cf_add(rule) {
-            Ok(()) => {
-                self.wb.auto_evaluate();
-                self.changed(cx)
-            }
+        match self.wb.evaluate_once(|w| w.cf_add(rule)) {
+            Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
         }
     }
@@ -1181,11 +1177,10 @@ impl SheetView {
             };
             calc::cf_types::CfRuleInput::CellIs { operator, formula: v1, formula2, format, stop_if_true: false }
         };
-        if let Err(e) = self.wb.cf_add(rule) {
+        if let Err(e) = self.wb.evaluate_once(|w| w.cf_add(rule)) {
             if let Some(Dlg::CellIs(..,error))=&mut self.dlg {*error=Some(errors::conditional(&e));}
             cx.notify();return;
         }
-        self.wb.auto_evaluate();
         self.close_dlg(window, cx);
         self.changed(cx);
     }
@@ -1247,23 +1242,6 @@ impl SheetView {
         self.find = None;
         window.focus(&self.field.focus_handle(cx));
         cx.notify();
-    }
-
-    fn find_next(&mut self, cx: &mut Context<Self>) {
-        // What is being typed in a cell counts too.
-        if !self.settle(cx) { return }
-        let Some((f, _)) = &self.find else { return };
-        let needle = f.read(cx).text.clone();
-        match self.wb.find(&needle) {
-            Some(cell) => {
-                self.note = None;
-                self.select(cell, cell, cx)
-            }
-            None => {
-                self.note = Some(crate::settings::tr("找不到匹配的内容", "No matches").into());
-                cx.notify()
-            }
-        }
     }
 
     fn replace_all(&mut self, cx: &mut Context<Self>) {
@@ -1372,8 +1350,7 @@ impl SheetView {
             ((r2 + 1, c1), Some(format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2)))
         };
         let formula = format!("={f}({})", range.unwrap_or_default());
-        let _ = self.wb.model.set_user_input(sheet, target.0, target.1, &formula);
-        self.wb.auto_evaluate();
+        let _ = self.wb.evaluate_once(|w| w.model.set_user_input(sheet, target.0, target.1, &formula));
         self.select(target, target, cx);
         self.changed(cx);
     }
@@ -1714,30 +1691,6 @@ impl SheetView {
     fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         crate::compatibility::request(self,path,window,cx);
     }
-
-    fn save_approved(&mut self, path: PathBuf, target: crate::save_conflict::SaveTarget, cx: &mut Context<Self>) {
-        let kind=Self::save_kind(&path);
-        let password=self.protection.output_password(kind);
-        let result=self.wb.save(kind).map_err(|e| e.to_string()).map(|b|crate::crypt::seal(b,password)).and_then(|b| {
-            self.protection.authorize_save(&path,kind)?;
-            target.write(&path,&b).map_err(|e|e.to_string())
-        });
-        match result {
-            Ok(fingerprint) => {
-                if let Err(e)=self.protection.saved(&path,kind) { self.note=Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
-                self.save_fingerprint = fingerprint;
-                self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.path = Some(path);
-                self.wb.kind = kind;
-                self.wb.date1904_converted = false;
-                self.dirty = false;
-                self.note = None;
-                cx.emit(DocViewEvent::Saved);
-            }
-            Err(e) => self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()),
-        }
-        cx.notify();
-    }
 }
 
 impl crate::compatibility::CompatibleSave for SheetView {
@@ -1745,10 +1698,27 @@ impl crate::compatibility::CompatibleSave for SheetView {
         self.wb.compatibility_report(Self::save_kind(path))
     }
 
-    fn save_pending(&self) -> bool {self.save_pending}
-    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn save_fingerprint(&self) -> Option<crate::save_conflict::FileFingerprint> {self.save_fingerprint}
-    fn write_approved(&mut self,path:PathBuf,target:crate::save_conflict::SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
+    type Extra=();
+    fn saver_mut(&mut self) -> &mut crate::saving::Saver {&mut self.saver}
+    fn edited(&mut self) -> &mut bool {&mut self.dirty}
+    fn protection(&mut self) -> Option<&mut crate::crypt::ProtectionState> {Some(&mut self.protection)}
+
+    fn copy_to_save(&mut self, path: &std::path::Path, _cx: &mut Context<Self>) -> Option<crate::saving::Job<()>> {
+        self.note = None;
+        let (wb, kind) = (self.wb.detach(), Self::save_kind(path));
+        Some(crate::saving::Job { kind, protection: Some(self.protection.clone()), build: Box::new(move || wb.save(kind).map(|b| (b, ())).map_err(|e| e.to_string())) })
+    }
+
+    fn save_done(&mut self, path: PathBuf, _: (), _cx: &mut Context<Self>) {
+        self.wb.kind = Self::save_kind(&path);
+        self.wb.date1904_converted = false;
+        self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.path = Some(path);
+    }
+
+    fn save_failed(&mut self, e: &str, _cx: &mut Context<Self>) {
+        self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into());
+    }
 }
 
 impl Focusable for SheetView {
@@ -1780,9 +1750,72 @@ fn xls_open_note(date1904_converted:bool)->String {
     if date1904_converted {crate::settings::tr("XLS 兼容模式 · 1904 日期已转为 1900；保存前将提示损失","XLS compatibility mode · 1904 dates converted to 1900; losses are shown before saving").into()} else {crate::settings::tr("XLS 兼容模式：保存前会提示已识别的损失","XLS compatibility mode: identified losses are shown before saving").into()}
 }
 
+/// A file read and parsed: what [`SheetView`] opens, made on any thread.
+pub(crate) struct SheetFile { path: PathBuf, opened: crate::crypt::OpenedBytes, kind: FileKind, name: String, workbook: Result<Workbook, String> }
+
+impl SheetFile {
+    /// `Err`: the file could not be read.
+    pub(crate) fn read(open: &DocOpen) -> Result<Self, String> {
+        let (path, opened) = crate::office::read_docopen_file(open).map_err(|e| e.to_string())?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank_title);
+        let bytes = opened.bytes.as_slice();
+        let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        let workbook = Workbook::open(bytes, kind, &name).map_err(|e| e.to_string());
+        Ok(SheetFile { path, opened, kind, name, workbook })
+    }
+}
+
+fn blank_title() -> String { crate::settings::tr("工作簿1", "Book 1").to_string() }
+
+impl SheetView {
+    pub(crate) fn from_file(file: Result<SheetFile, String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let file = match file {
+            Ok(file) => file,
+            Err(e) => { let mut v = Self::build(Workbook::new(&blank_title()), None, blank_title(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
+        };
+        let SheetFile { path: p, opened, kind, name, workbook } = file;
+        let decrypted = opened.protected_origin.is_some();
+        match workbook {
+            Ok(mut wb) => {
+                let legacy = !kind.writable();
+                let template_copy = kind == FileKind::Xltx;
+                let title = if template_copy {
+                    format!("{}.xlsx", p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Workbook".into()))
+                } else {
+                    name
+                };
+                if template_copy {
+                    wb.kind = FileKind::Xlsx;
+                }
+                let mut v = Self::build(wb, (!legacy && !template_copy).then(|| p.clone()), title, window, cx);
+                v.saver = crate::saving::Saver::opened(opened.fingerprint);
+                v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                if template_copy {
+                    v.note = Some(crate::settings::tr("模板已作为新工作簿打开；保存将创建 .xlsx 副本，原 XLTX 不会被修改。", "Template opened as a new workbook; saving creates an .xlsx copy and leaves the original XLTX unchanged.").into());
+                } else if legacy {
+                    v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
+                } else if kind == FileKind::Xls {
+                    v.note = Some(xls_open_note(v.wb.date1904_converted).into());
+                } else if decrypted {
+                    v.note = Some(crate::crypt::opened_note().into());
+                } else if v.wb.date1904_converted {
+                    v.note = Some(crate::settings::tr("此文件使用 1904 日期系统，已换算为 1900 系统显示；保存后按 1900 系统存储", "This file uses the 1904 date system and was converted to 1900; it saves in the 1900 system").into());
+                }
+                v
+            }
+            Err(e) => {
+                let mut v = Self::build(Workbook::new(&name), None, name, window, cx);
+                v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
+                v
+            }
+        }
+    }
+}
+
 impl DocView for SheetView {
     const FAMILY: Family = Family::Sheet;
-    fn modal_open(&self, _cx: &App) -> bool { sheet_modal_blocks_commands(self.dlg.is_some()||self.x.spell.dialog.is_some(),self.save_pending) }
+    fn modal_open(&self, _cx: &App) -> bool { sheet_modal_blocks_commands(self.dlg.is_some()||self.x.spell.dialog.is_some(),self.saver.pending) }
     fn can_encrypt(&self, _cx: &App) -> bool {
         self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xltx"))
     }
@@ -1796,53 +1829,9 @@ impl DocView for SheetView {
     }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let blank = || crate::settings::tr("工作簿1", "Book 1").to_string();
+        let blank = blank_title;
         match open {
-            DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => {
-                let (p, opened) = match crate::office::read_docopen_file(open) {
-                    Ok(file) => file,
-                    Err(e) => { let mut v = Self::build(Workbook::new(&blank()), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
-                };
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
-                let bytes = opened.bytes.as_slice();
-                let decrypted = opened.protected_origin.is_some();
-                let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, p.extension().and_then(|e| e.to_str()).unwrap_or("")));
-                match Workbook::open(bytes, kind, &name) {
-                    Ok(mut wb) => {
-                        let legacy = !kind.writable();
-                        let template_copy = kind == FileKind::Xltx;
-                        let title = if template_copy {
-                            format!("{}.xlsx", p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Workbook".into()))
-                        } else {
-                            name
-                        };
-                        if template_copy {
-                            wb.kind = FileKind::Xlsx;
-                        }
-                let mut v = Self::build(wb, (!legacy && !template_copy).then(|| p.clone()), title, window, cx);
-                        v.save_fingerprint = opened.fingerprint;
-                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
-                        if template_copy {
-                            v.note = Some(crate::settings::tr("模板已作为新工作簿打开；保存将创建 .xlsx 副本，原 XLTX 不会被修改。", "Template opened as a new workbook; saving creates an .xlsx copy and leaves the original XLTX unchanged.").into());
-                        } else if legacy {
-                            v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
-                        } else if kind == FileKind::Xls {
-                            v.note = Some(xls_open_note(v.wb.date1904_converted).into());
-                        } else if decrypted {
-                            v.note = Some(crate::crypt::opened_note().into());
-                        } else if v.wb.date1904_converted {
-                            v.note = Some(crate::settings::tr("此文件使用 1904 日期系统，已换算为 1900 系统显示；保存后按 1900 系统存储", "This file uses the 1904 date system and was converted to 1900; it saves in the 1900 system").into());
-                        }
-                        v
-                    }
-                    Err(e) => {
-                        let mut v = Self::build(Workbook::new(&name), None, name, window, cx);
-                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
-                        v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
-                        v
-                    }
-                }
-            }
+            DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => Self::from_file(SheetFile::read(open), window, cx),
             DocOpen::Backup(meta, bytes) => {
                 let kind=pureoffice_opc::sniff(bytes,&meta.kind);
                 let wb = Workbook::open(bytes, kind, &meta.title).unwrap_or_else(|_| Workbook::new(&meta.title));
@@ -1863,12 +1852,15 @@ impl DocView for SheetView {
     }
 
     fn dirty(&self, _cx: &App) -> bool {
-        self.dirty
+        self.dirty || self.saver.unsaved()
     }
 
+    fn saver(&self) -> Option<&crate::saving::Saver> { Some(&self.saver) }
+
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_pending {return;}
+        if self.saver.pending {return;}
         self.commit(cx);
+        if !as_copy && self.saver.again() {return;}
         let needs_xlsx=(!self.wb.charts.is_empty() || !self.wb.pivots.is_empty()) && !matches!(self.wb.kind,FileKind::Xlsx|FileKind::Xlsm|FileKind::Xltx);
         let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(Self::save_kind(p)).is_none());
         if !as_copy && !needs_xlsx && !protected_target && let Some(p) = self.path.clone() {
@@ -1888,7 +1880,7 @@ impl DocView for SheetView {
     }
 
     fn command(&mut self, command: DocCommand, _window: &mut Window, cx: &mut Context<Self>) {
-        if sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) {return;}
+        if sheet_modal_blocks_commands(self.dlg.is_some(),self.saver.pending) {return;}
         match command {
             DocCommand::ZoomIn => self.set_zoom(self.zoom + 0.1, cx),
             DocCommand::ZoomOut => self.set_zoom(self.zoom - 0.1, cx),
@@ -1909,7 +1901,7 @@ impl DocView for SheetView {
     }
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let modal=sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending);
+        let modal=sheet_modal_blocks_commands(self.dlg.is_some(),self.saver.pending);
         if modal {
             self.ribbon.open_menu=None;
             self.ribbon.open_group=None;
@@ -1918,16 +1910,19 @@ impl DocView for SheetView {
         Some(div().relative().w_full().on_mouse_down(MouseButton::Left,cx.listener(Self::retain_input_focus)).child(crate::ribbon::render(&r,self,window,cx)).into_any_element())
     }
 
-    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+    fn ribbon_look(&mut self) -> Option<crate::ribbon::Look> { Some(ribbon::ribbon().look(self)) }
+
+    fn backup_snapshot(&self, _cx: &App) -> Option<crate::office::Snapshot> {
         if self.protection.sensitive() { return None; }
-        self.wb.save(backup_kind(self.wb.has_macros())).ok()
+        let (wb,kind)=(self.wb.detach(),backup_kind(self.wb.has_macros()));
+        Some(Box::new(move||wb.save(kind).ok()))
     }
 
     fn backup_ext(&self) -> &'static str {
         backup_ext(self.wb.has_macros())
     }
 
-    fn status_items(&self, _cx: &App) -> Vec<SharedString> {
+    fn status_items(&self, cx: &App) -> Vec<SharedString> {
         let mut v = vec![];
         if self.x.brush.is_some() { v.push(crate::settings::tr("格式刷：选择要应用格式的单元格，按 Esc 退出","Format painter: select the cells to format, Esc to stop").into()); }
         if let Some(n) = self.current_note() {
@@ -1939,9 +1934,8 @@ impl DocView for SheetView {
                 v.push(text.into());
             }
         }
-        let s = self.wb.stats();
         let (r1, c1, r2, c2) = self.wb.selection();
-        if (r1, c1) != (r2, c2) && s.count > 0 {
+        if (r1, c1) != (r2, c2) && let Some(s) = self.selection_stats(cx) && s.count > 0 {
             if s.numbers > 0 {
                 v.push(crate::localized_format!("平均值: {}", "Average: {}", fmt_num(s.sum / s.numbers as f64)).into());
             }
@@ -1970,7 +1964,7 @@ impl DocView for SheetView {
     }
 
     fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) {return;}
+        if sheet_modal_blocks_commands(self.dlg.is_some(),self.saver.pending) {return;}
         ribbon::ribbon().run(id, self, window, cx)
     }
 
@@ -2775,7 +2769,7 @@ impl Render for SheetView {
             .child(formula)
             .children(self.find.as_ref().map(|(f, r)| {
                 let bx = |e: &Entity<TextField>| div().w(px(200.)).h(px(24.)).px(px(6.)).flex().items_center().bg(fluent::surface()).border_1().border_color(fluent::stroke()).rounded(px(4.)).child(e.clone());
-                let btn = |id: &'static str, label: &'static str| div().id(id).h(px(24.)).px(px(10.)).flex().items_center().rounded(px(4.)).border_1().border_color(fluent::stroke()).bg(fluent::surface()).text_size(px(12.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).child(crate::ui::ui_text(label));
+                let btn = |id: &'static str, label: &'static str| div().id(id).h(px(24.)).px(px(10.)).flex().items_center().rounded(px(4.)).border_1().border_color(fluent::stroke()).bg(fluent::surface()).text_size(px(12.)).text_color(fluent::text()).cursor_pointer().hover(|d| d.bg(fluent::hover())).child(crate::ui::ui_text(label));
                 div()
                     .h(px(34.))
                     .flex()
@@ -3097,7 +3091,7 @@ mod time_input_tests {
     #[test]
     fn typed_time_is_numeric_and_survives_undo_and_file_roundtrips() {
         let mut wb=workbook();let mut history=WorkbookHistory::new(&wb);
-        submit_cell_input(&mut wb,0,4,3,"6:00").unwrap();wb.model.evaluate();assert!(history.record(&wb));
+        submit_cell_input(&mut wb,0,4,3,"6:00").unwrap();assert!(history.record(&wb));
         assert_eq!(number(&wb,4,3),0.25);assert_eq!(number(&wb,4,8),0.25);assert_eq!(wb.model.get_cell_content(0,4,3).unwrap(),"6:00");assert_eq!(wb.model.get_cell_content(0,4,8).unwrap(),"=C4");
         assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");assert_eq!(wb.model.get_formatted_cell_value(0,4,3).unwrap(),"6:00");assert_eq!(wb.model.get_formatted_cell_value(0,4,8).unwrap(),"0.25");
         assert!(history.undo(&mut wb).unwrap());assert_eq!(number(&wb,4,3),0.5);assert_eq!(number(&wb,4,8),0.5);assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");
@@ -3109,7 +3103,7 @@ mod time_input_tests {
     fn clock_input_boundaries_and_seconds_become_day_fractions() {
         for (text,format,expected) in [("6:00","h:mm",0.25),("00:00","h:mm",0.),("23:59","h:mm",86340./86400.),("6:00:30","h:mm:ss",21630./86400.)] {
             let mut wb=workbook();wb.model.update_range_style(&Area {sheet:0,row:4,column:3,width:1,height:1},"num_fmt",format).unwrap();
-            submit_cell_input(&mut wb,0,4,3,text).unwrap();wb.model.evaluate();assert!((number(&wb,4,3)-expected).abs()<1e-12,"{text}");assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,format);assert_eq!(number(&wb,4,8),expected,"dependent formula for {text}");
+            submit_cell_input(&mut wb,0,4,3,text).unwrap();assert!((number(&wb,4,3)-expected).abs()<1e-12,"{text}");assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,format);assert_eq!(number(&wb,4,8),expected,"dependent formula for {text}");
         }
     }
 

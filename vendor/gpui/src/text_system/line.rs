@@ -59,6 +59,27 @@ impl ShapedLine {
         self
     }
 
+    // pureoffice: added.
+    /// The same line `scale` times as large, every glyph where it was: shaping
+    /// at another size would space the letters differently.
+    pub fn scaled(mut self, scale: f32) -> Self {
+        if scale != 1. {
+            let mut layout = LineLayout {
+                font_size: self.layout.font_size * scale,
+                width: self.layout.width * scale,
+                ascent: self.layout.ascent * scale,
+                descent: self.layout.descent * scale,
+                runs: self.layout.runs.clone(),
+                len: self.layout.len,
+            };
+            for glyph in layout.runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+                glyph.position = glyph.position.map(|v| v * scale);
+            }
+            self.layout = Arc::new(layout);
+        }
+        self
+    }
+
     /// Paint the line of text to the window.
     pub fn paint(
         &self,
@@ -116,10 +137,31 @@ pub struct WrappedLine {
     pub(crate) layout: Arc<WrappedLineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    // pureoffice: was 32 inline, 3 KB for every line, one run or none in most.
+    pub(crate) decoration_runs: SmallVec<[DecorationRun; 1]>,
 }
 
 impl WrappedLine {
+    // pureoffice: added.
+    /// Wrap the line at another width, without shaping it again.
+    pub fn rewrap(&mut self, wrap_width: Option<Pixels>) {
+        if self.layout.wrap_width == wrap_width {
+            return;
+        }
+        let unwrapped_layout = self.layout.unwrapped_layout.clone();
+        let wrap_boundaries = match wrap_width {
+            Some(width) => {
+                unwrapped_layout.compute_wrap_boundaries(&self.text, width, Some(usize::MAX))
+            }
+            None => SmallVec::new(),
+        };
+        self.layout = Arc::new(WrappedLineLayout {
+            unwrapped_layout,
+            wrap_boundaries,
+            wrap_width,
+        });
+    }
+
     /// The length of the underlying, unwrapped layout, in utf-8 bytes.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {

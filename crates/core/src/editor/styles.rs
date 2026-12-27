@@ -171,6 +171,7 @@ impl Core {
         for (id, old, was) in before {
             let Some(style) = self.block(id).and_then(|b| self.style_of(b)) else { continue };
             let (new, level) = (self.resolved(&style), self.style_def(&style).map_or(0, |d| self.level_of(&d)));
+            if new == old && level == was { continue }
             let Some(b) = self.block_mut(id) else { continue };
             if level != was && level_in(b) == Some(was) {
                 let seq_auto = matches!(b.kind, BlockKind::Heading { seq_auto: true, .. });
@@ -178,6 +179,53 @@ impl Core {
             }
             materialize(b, &new, &old, false);
         }
+    }
+
+    /// For blocks coming from a document with the styles `from`: a style by the same name here is
+    /// theirs too, and one that isn't is returned, to add. What was set by hand on top stays.
+    pub(super) fn adopt_styles(&self, blocks: &mut [Block], from: &[StyleDef]) -> Vec<StyleDef> {
+        fn each(list: &mut [Block], f: &mut dyn FnMut(&mut Block)) {
+            for b in list {
+                f(b);
+                if !b.children.is_empty() { each(&mut b.children, f); }
+                if let BlockKind::Table(t) = &mut b.kind { for c in t.rows.iter_mut().flatten() { each(&mut c.blocks, f); } }
+            }
+        }
+        if from == self.doc.styles { return vec![]; }
+        let mut used: Vec<String> = vec![];
+        each(blocks, &mut |b| if let Some(id) = b.ext.as_ref().and_then(|e| e.style.clone()) && !used.contains(&id) { used.push(id); });
+        let mut names: Vec<(String, Option<String>)> = vec![];
+        let mut add: Vec<StyleDef> = vec![];
+        let mut i = 0;
+        while let Some(id) = used.get(i).cloned() {
+            i += 1;
+            if builtin_level(&id).is_some() { names.push((id.clone(), Some(id))); continue; }
+            let Some(def) = from.iter().find(|s| s.id == id) else {
+                names.push((id.clone(), self.doc.styles.iter().any(|s| s.id == id).then_some(id)));
+                continue;
+            };
+            let ours = self.doc.styles.iter().find(|s| s.id == id && s.name == def.name).or_else(|| self.doc.styles.iter().find(|s| s.name == def.name));
+            let to = ours.map(|s| s.id.clone()).unwrap_or_else(|| {
+                let taken = |id: &str| self.doc.styles.iter().chain(&add).any(|s| s.id == id);
+                let to = if taken(&id) { (1..).map(|n| format!("{id}{n}")).find(|id| !taken(id)).unwrap() } else { id.clone() };
+                add.push(StyleDef { id: to.clone(), ..def.clone() });
+                if let Some(base) = &def.based_on && !used.contains(base) { used.push(base.clone()); }
+                to
+            });
+            names.push((id, Some(to)));
+        }
+        let of = |id: &str| names.iter().find(|(n, _)| n == id).and_then(|(_, to)| to.clone());
+        for s in &mut add { s.based_on = s.based_on.take().and_then(|b| of(&b)); }
+        let here: Vec<StyleDef> = self.doc.styles.iter().chain(&add).cloned().collect();
+        let look = |styles: &[StyleDef], id: &str| styles.iter().find(|s| s.id == id).cloned().or_else(|| builtin_def(id)).map(|d| resolve(styles, &d)).map(|d| StyleDef { id: String::new(), name: String::new(), based_on: None, ..d }).unwrap_or_default();
+        each(blocks, &mut |b| {
+            let Some(id) = self.style_of(b) else { return };
+            let to = of(&id);
+            if b.ext.as_ref().is_some_and(|e| e.style.is_some() && e.style != to) { b.ext_mut(|e| e.style = to.clone()); }
+            let (old, new) = (look(from, &id), look(&here, to.as_deref().unwrap_or(&id)));
+            if old != new { materialize(b, &new, &old, false); }
+        });
+        add
     }
 
     /// Whether text in `def` is bold / italic, all told: what it says itself,
@@ -389,7 +437,7 @@ mod tests {
         assert_eq!(levels(&c), [Some(1), Some(1), Some(3), None]);
         assert!(c.define_style(on("Heading2")));
         assert_eq!(levels(&c), [Some(2), Some(2), Some(3), None]);
-        assert!(matches!(c.block(ids[0]).unwrap(), Block { kind: BlockKind::Heading { seq_auto: true, .. }, folded: true, .. }), "numbering and fold stay");
+        assert!(matches!(&**c.block(ids[0]).unwrap(), crate::model::BlockData { kind: BlockKind::Heading { seq_auto: true, .. }, folded: true, .. }), "numbering and fold stay");
         // What another paragraph gets from the style now is the same.
         assert!(c.apply_style(&ids[4..], "Chapter"));
         assert_eq!(level_in(c.block(ids[4]).unwrap()), Some(2));

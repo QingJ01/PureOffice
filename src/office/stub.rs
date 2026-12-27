@@ -129,8 +129,9 @@ impl DocView for StubDoc {
         cx.notify();
     }
 
-    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
-        Some(self.snapshot())
+    fn backup_snapshot(&self, _cx: &App) -> Option<super::Snapshot> {
+        let bytes = self.snapshot();
+        Some(Box::new(move || Some(bytes)))
     }
 
     fn kind_label(&self, _cx: &App) -> &'static str {

@@ -6,6 +6,7 @@ mod test_fn_chisq_test;
 mod test_fn_confidence;
 mod test_fn_covariance;
 mod test_fn_devsq;
+mod test_fn_distribution_limits;
 mod test_fn_expon_dist;
 mod test_fn_f;
 mod test_fn_f_test;

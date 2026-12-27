@@ -85,8 +85,29 @@ pub(crate) fn bessel_k(n: i32, x: f64) -> f64 {
     let tox = 2.0 / x;
     let mut bkm = bessel_k0(x);
     let mut bk = bessel_k1(x);
+    if bk < f64::MIN_POSITIVE {
+        return bessel_k_large(n as f64, x);
+    }
     for j in 1..n {
+        // pureoffice: from here on it stays as it is
+        if bk.is_infinite() {
+            break;
+        }
         (bkm, bk) = (bk, bkm + (j as f64) * tox * bk);
     }
     bk
+}
+
+/// pureoffice: K0 and K1 are too small to start from if x is more than about 705,
+/// K(n, x) need not be. The uniform expansion for large orders, which for such an x
+/// is right to about 12 digits for small ones as well. DLMF 10.41.4
+fn bessel_k_large(n: f64, x: f64) -> f64 {
+    let root = n.hypot(x);
+    let q = 1.0 / root;
+    let s = (n * q) * (n * q);
+    let u1 = q * (3.0 - 5.0 * s) / 24.0;
+    let u2 = q * q * (81.0 + s * (-462.0 + s * 385.0)) / 1152.0;
+    let u3 = q * q * q * (30375.0 + s * (-369603.0 + s * (765765.0 - s * 425425.0))) / 414720.0;
+    let log = n * (n / x).asinh() - root;
+    (std::f64::consts::FRAC_PI_2 * q).sqrt() * log.exp() * (1.0 - u1 + u2 - u3)
 }

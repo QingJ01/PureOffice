@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn column_revision_refusals_do_not_mutate_or_checkpoint() {
-        for case in 0..6 {
+        for case in 0..5 {
             let (mut core, table) = seed();
             match case {
                 0 => table_mut(&mut core, table).header_col = true,
@@ -154,10 +154,15 @@ mod tests {
             }
             core.select_cells(CellSel { table, anchor: (0, 0), head: (1, 3), kind: CellSelKind::Cols });
             let before = (core.doc.clone(), core.sel, core.cell_sel); core.dirty = false;
-            if case == 5 { core.table_delete_selected(); } else { core.table_insert(table, true, 1); }
+            core.table_insert(table, true, 1);
             assert_eq!((core.doc.clone(), core.sel, core.cell_sel), before); assert!(!core.dirty); assert!(!core.undo());
             assert!(core.take_track_error().is_some());
         }
+        // All of its columns are the table.
+        let (mut core, table) = seed();
+        core.select_cells(CellSel { table, anchor: (0, 0), head: (1, 3), kind: CellSelKind::Cols });
+        core.table_delete_selected();
+        assert!(core.table(table).unwrap().whole_revision().is_some_and(|t| t.kind == TrackKind::Del));
         for tracking in [true, false] { for operation in 0..8 {
             let (mut core, table) = seed(); edit(&mut core, table, false); core.set_tracking(tracking, "Ada");
             core.select_cells(CellSel { table, anchor: (0, 1), head: (1, 2), kind: CellSelKind::Cols });

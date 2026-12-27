@@ -1,5 +1,7 @@
 // This are somewhat lower precision than the BesselJ and BesselY
 
+use super::bessel_util::{beyond_max_order, MAX_ORDER};
+
 // needed for BesselK
 pub(crate) fn bessel_i0(x: f64) -> f64 {
     // Parameters of the polynomial approximation
@@ -115,6 +117,13 @@ pub(crate) fn bessel_i(n: i32, x: f64) -> f64 {
     if x.abs() > large_number {
         return 0.0;
     };
+
+    if n > MAX_ORDER {
+        // I(n, n / sinh(t)) < exp(n (coth(t) - t))
+        let order = n as f64;
+        let root = order.hypot(x);
+        return beyond_max_order(root - order * ((order + root) / x.abs()).ln());
+    }
 
     let tox = 2.0 / x.abs();
     let mut bip = 0.0;

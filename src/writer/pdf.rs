@@ -10,6 +10,7 @@
 use super::WriterView;
 use super::{TocEntry, layout};
 use super::layout::Placed;
+use super::render::Seen;
 use crate::editor::text::TextSpec;
 use crate::editor_theme::{self, body_font, style};
 use crate::editor_ui::{CJK_PUNCT_FONT, is_cjk_punct};
@@ -29,9 +30,7 @@ pub fn export_pdf(view: &mut WriterView, window: &mut Window, cx: &mut Context<W
         eprintln!("export pdf: Quartz PDFContext is macOS only");
         return;
     }
-    if view.pages_stale || view.pages.pages.is_empty() {
-        view.repaginate(window);
-    }
+    view.all_pages(window, cx);
     let name = format!("{}.pdf", view.document_title().replace(['/', ':', '\\'], "_"));
     // `transfer::save_path` is the app's single save channel: devtools `pick`
     // answers it first, the system panel otherwise.
@@ -65,9 +64,7 @@ pub fn print_doc(view: &mut WriterView, window: &mut Window, cx: &mut Context<Wr
         eprintln!("print: NSPrintOperation is macOS only");
         return;
     }
-    if view.pages_stale || view.pages.pages.is_empty() {
-        view.repaginate(window);
-    }
+    view.all_pages(window, cx);
     let (doc,warnings) = match to_pdf_doc_with_warnings(view, window) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 打印失败 / Print failed: {e}"));cx.notify();return;}};
     if let Some(warning)=warnings.first() {view.toast(warning);cx.notify();}
     let title = view.document_title();
@@ -126,7 +123,8 @@ fn build_light(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,
     let mut warnings=Vec::new();
     let total = pages.pages.len();
     let note_nos=super::notes::note_numbers(doc);
-    let index=super::index_ui::index_lines(doc,pages);
+    let index=super::index_ui::index_lines(pages);
+    let blocks=crate::editor::core::block_index(doc);
     let eq_first=super::equations::eq_numbers(doc);
     let (doc_w, doc_h) = setup.size_px();
     let paper = setup.page_color.map(|c| palette::hex(c & 0xFF_FFFF));
@@ -147,15 +145,18 @@ fn build_light(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,
         paint_header_footer(&mut out, &hf.footer);
         if page.note_title.is_none() && let Some(mark) = &watermark { paint_watermark(&mut out, mark, page); }
         paint_page_lines(&mut out, page);
+        let print = Print { blocks: &blocks, toc, index: &index, note_nos: &note_nos, pages };
+        for f in page.frames() { paint_frame(&mut out, print, &f, (m.left, m.top)); }
         for band in &page.bands {
             for placed in &band.placements {
-                let Some(block) = super::render::find_block(doc, placed.id) else { continue };
+                let Some(&block) = blocks.get(&placed.id) else { continue };
                 let x = m.left + placed.x;
                 let y = m.top + placed.y;
                 // In a column the rest of the text area is right indent.
                 let w = (page.content_w - placed.x - placed.indent_right.max(0.)).max(8.);
+                if layout::revised(block) { out.items.push(Item::Rect { x: m.left - layout::CHANGE_BAR, y, w: 1.5, h: placed.height(), fill: Some(rgba(theme::c(theme::craft::N500))), stroke: None }); }
                 if placed.atomic {
-                    if let Some(warning)=paint_atomic(&mut out,(toc,&index),block,placed,(x,y,w),&note_nos,pages)? && !warnings.contains(&warning) {warnings.push(warning);}
+                    for warning in paint_atomic(&mut out,block,placed,(x,y,w),print)? {if !warnings.contains(&warning) {warnings.push(warning);}}
                     continue;
                 }
                 if let Some(bg) = block.bg.as_ref().filter(|_| block.kind.has_text()).and_then(|n| theme::bg_swatch(&n.0)) {
@@ -167,14 +168,10 @@ fn build_light(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,
                         out.items.push(Item::Poly { pts: s.pts, closed: false, fill: None, stroke: Some(palette::hex(bd.line.color & 0xFF_FFFF)), width: s.width });
                     }
                 }
-                let text_x = if placed.marker.is_some() { x + layout::MARKER_W } else { x };
-                let text_w = w - if placed.marker.is_some() { layout::MARKER_W } else { 0. };
-                if let Some(marker) = &placed.marker {
-                    out.items.push(Item::Text {
-                        x, y, w: layout::MARKER_W, align: PdfAlign::Left, line: placed.style.line,
-                        spans: vec![Span { text: marker.clone(), font: doc_font(), size: placed.style.size, bold: false, italic: false, color: rgba(Theme::text()), bg: None, underline: false, strike: false }],
-                    });
-                }
+                let marker_w = placed.style.marker;
+                let text_x = x + marker_w;
+                let text_w = w - marker_w;
+                if let Some(marker) = &placed.marker { paint_marker(&mut out, marker, &placed.style, (x, y, w)); }
                 let spec = super::render::spec_for(&placed.style, 1.);
                 let mut ly = y;
                 let (o0, o1) = layout::tab_origins(block, &placed.style);
@@ -232,6 +229,12 @@ fn build_light(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,
         out_pages.push(out);
     }
     Ok((PdfDoc { w: doc_w * SCALE, h: doc_h * SCALE, scale: SCALE, pages: out_pages },warnings))
+}
+
+/// What stands before a list item's text (`w` is the item's, so that a number never folds).
+fn paint_marker(out: &mut PagePaint, marker: &str, style: &layout::RunStyle, (x, y, w): (f32, f32, f32)) {
+    let color = rgba(super::render::spec_for(style, 1.).color);
+    out.items.push(Item::Text { x, y, w, align: PdfAlign::Left, line: style.line, spans: vec![Span { text: marker.to_string(), font: doc_font(), size: style.size, bold: style.bold, italic: false, color, bg: None, underline: false, strike: false }] });
 }
 
 /// 水印: the text turned about the text area's centre at its opacity, or the
@@ -486,7 +489,98 @@ fn word_art_colors(art:&crate::model::WordArt)->pureoffice_core::wordart::Colors
     pureoffice_core::wordart::Colors {fill:color(&art.fill),gradient:art.gradient.as_ref().map(color),outline:art.outline.as_ref().map(color),glow:art.glow.as_ref().map(color),shadow:palette::Rgba {r:0,g:0,b:0,a:0.4}}
 }
 
-fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core::index::IndexLine]),block: &Block,placed: &Placed,(x,y,w):(f32,f32,f32),note_nos:&rustc_hash::FxHashMap<crate::model::BlockId,u32>,pages:&layout::Pages) -> Result<Option<&'static str>,String> {
+/// What is printed besides the block itself.
+#[derive(Clone, Copy)]
+struct Print<'a> { blocks: &'a rustc_hash::FxHashMap<crate::model::BlockId, &'a Block>, toc: &'a [TocEntry], index: &'a [pureoffice_core::index::IndexLine], note_nos: &'a rustc_hash::FxHashMap<crate::model::BlockId, u32>, pages: &'a layout::Pages }
+
+/// A 引用's bar or a 高亮块's field and icon, `at` this place on the page.
+fn paint_frame(out: &mut PagePaint, print: Print, f: &layout::Drawn, (x, y): (f32, f32)) {
+    let Some(block) = print.blocks.get(&f.id) else { return };
+    let (x, y0) = (x + f.x, y + f.y);
+    let BlockKind::Callout { emoji, bg, border, .. } = &block.kind else { out.items.push(Item::Rect { x, y: y0, w: layout::QUOTE_BAR, h: f.h, fill: Some(rgba(Theme::quote_bar())), stroke: None }); return };
+    let (bg, border) = super::render::callout_colors(bg.as_ref(), border.as_ref());
+    out.items.push(Item::Rect { x, y: y0, w: f.w, h: f.h, fill: Some(rgba(bg)), stroke: Some(rgba(border)) });
+    if let Some(icon) = f.icon { out.items.push(Item::Text { x: x + layout::ICON.0, y: y + icon, w: layout::ICON.1 * 2., align: PdfAlign::Left, line: layout::BODY_LINE, spans: vec![Span { text: emoji.clone(), font: doc_font(), size: layout::ICON.1, bold: false, italic: false, color: rgba(Theme::text()), bg: None, underline: false, strike: false }] }); }
+}
+
+/// A table in a box, or what of it is seen on the page, and the ones in its cells.
+fn paint_table(out: &mut PagePaint, block: &Block, t: &crate::model::Table, placed: &Placed, (x, y, w): (f32, f32, f32), seen: Seen, print: Print) -> Result<Vec<&'static str>, String> {
+    let border = rgba(Theme::line_border());
+    let mut warnings = vec![];
+    // Column widths normalized to the placed width, mirroring the table's columns.
+    let total: f32 = t.col_widths.iter().sum();
+    let n = t.ncols().max(1);
+    let widths: Vec<f32> = if total > 0. { t.col_widths.iter().map(|c| c / total * w).collect() } else { vec![w / n as f32; n] };
+    let heights = print.pages.table_rows.get(&block.id).cloned().unwrap_or_else(|| vec![placed.h / t.rows.len().max(1) as f32; t.rows.len()]);
+    // 表格样式: fills, border colour, bold / coloured header text.
+    let look = block.ext.as_ref().and_then(|e| e.table.as_ref());
+    let table_line = look.and_then(|l| pureoffice_core::table_style::table_style(&l.style)).map_or(border, |d| palette::hex(d.border));
+    let table_line = (!pureoffice_core::table_style::is_plain(look)).then_some(table_line);
+    let (from, to) = (seen.from.max(0.), seen.to.min(heights.iter().sum()));
+    out.items.push(Item::Rect { x, y: y + from + seen.shift, w, h: to - from, fill: None, stroke: table_line });
+    let mut bottom = 0f32;
+    for (r, row) in t.rows.iter().enumerate() {
+        let (mut cx, top) = (x, bottom);
+        bottom += heights.get(r).copied().unwrap_or(0.);
+        for (c, cell) in row.iter().enumerate() {
+            let cw = widths.get(c).copied().unwrap_or(w / n as f32);
+            let left = cx;
+            cx += cw;
+            let ch: f32 = heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum();
+            if cell.is_covered() || !seen.has(top, ch) { continue }
+            // A merged cell is as wide as its columns.
+            let mw: f32 = widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum();
+            let styled = look.map(|l| pureoffice_core::table_style::cell_look(t, l, r, c));
+            let fill = layout::row_tint(t, r).or_else(|| cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0))).map(rgba).or_else(|| styled.and_then(|s| s.fill).map(palette::hex));
+            let (from, to) = (top.max(seen.from), (top + ch).min(seen.to));
+            out.items.push(Item::Rect { x: left, y: y + from + seen.shift, w: mw, h: to - from, fill, stroke: table_line });
+            let down = y + top + seen.shift;
+            if layout::goes_down(cell) {
+                let paras = super::vertical::cell_paras(cell, print.note_nos, styled.is_some_and(|s| s.bold), styled.and_then(|s| s.text));
+                let k = out.items.len();
+                paint_vertical(out, &paras, (left + 5., down + 2., (mw - 10.).max(8.), (ch - 4.).max(8.)));
+                if to - from < ch - 0.01 { let items = out.items.split_off(k); out.items.push(Item::Clip { x: left, y: y + from + seen.shift, w: mw, h: to - from, items }); }
+                continue;
+            }
+            let seen = seen.below(top);
+            let parts = layout::cell_parts(cell, ch, &print.pages.inlines, &print.pages.table_rows);
+            for f in layout::cell_frames(&parts, mw - layout::CELL_PAD) {
+                // Of one that goes on on the next page only what is here.
+                let (y0, y1) = (f.y.max(seen.from), (f.y + f.h).min(seen.to));
+                if y1 > y0 { paint_frame(out, print, &layout::Drawn { y: y0, h: y1 - y0, icon: f.icon.filter(|y| seen.has(*y, layout::BODY_LINE)), ..f }, (left + 6., down + 1.)); }
+            }
+            for part in parts {
+                let boxes: Vec<(f32, f32)> = part.boxes().collect();
+                let layout::CellPara { block: b, mut style, marker, right, .. } = part.para;
+                if let Some(s) = styled { style.bold |= s.bold; style.ink = s.text.or(style.ink); }
+                let (spec, room) = (super::render::spec_for(&style, 1.), style.indent + style.marker);
+                let (px, pw) = (left + 6. + room, (mw - layout::CELL_PAD - room - right).max(8.));
+                if let Some(marker) = marker && boxes.first().is_some_and(|(at, h)| seen.has(*at, *h)) { paint_marker(out, &marker, &style, (left + 6. + style.indent, down + 1. + part.y, mw - layout::CELL_PAD - style.indent)); }
+                if let BlockKind::Table(t) = &b.kind {
+                    warnings.extend(paint_table(out, b, t, placed, (px, down + 1. + part.y, pw), seen.below(part.y), print)?);
+                } else if layout::is_box(&b.kind) {
+                    let p = Placed { id: b.id, style, h: part.h, part: None, ..placed.clone() };
+                    if seen.has(part.y, part.h) { warnings.extend(paint_atomic(out, b, &p, (px, down + 1. + part.y, pw), print)?); }
+                } else if let Some(lines) = print.pages.inlines.get(&b.id) {
+                    let line = b.para.line_height(style.line);
+                    let mut at = part.y;
+                    for (i, l) in lines.iter().enumerate() {
+                        let (ly, h) = part.lines.and(boxes.get(i).copied()).unwrap_or((at, l.h_or(line)));
+                        at = ly + h;
+                        if !seen.has(ly, h) { continue }
+                        let text = super::render::slice_rich(&b.text, l.start..l.end);
+                        let text = super::notes::display_text(&text, print.note_nos.get(&b.id).copied().unwrap_or(1));
+                        paint_rich(out, &text, &spec, (px, down + 1. + ly, pw), PdfAlign::Left, h);
+                    }
+                }
+            }
+        }
+    }
+    Ok(warnings)
+}
+
+fn paint_atomic(out: &mut PagePaint, block: &Block, placed: &Placed, (x, y, w): (f32, f32, f32), print: Print) -> Result<Vec<&'static str>, String> {
+    let Print { toc, index, note_nos, pages, .. } = print;
     let border = rgba(Theme::line_border());
     let display=super::notes::display_text(&block.text,note_nos.get(&block.id).copied().unwrap_or(1));
     match &block.kind {
@@ -498,7 +592,7 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                 let text=display.plain_text();let colors=word_art_colors(art);
                 let (items,warning)=pureoffice_core::pdf::wordart_items_with_warning(art,&text,bw,h,&colors,&doc_font(),art.font_size.clamp(8.,144.)).map_err(|e|format!("WordArt PDF assembly failed / 艺术字 PDF 组装失败: {e}"))?;
                 out.items.push(Item::Transform {matrix:[1.,0.,0.,1.,x,y],items});
-                return Ok(warning);
+                return Ok(warning.into_iter().collect());
             } else {
                 use crate::model::BoxShape;
                 match t.shape {
@@ -509,7 +603,7 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                 if t.vertical && t.shape!=BoxShape::Line {
                     let (l,tp,r,bt)=t.shape.text_inset();
                     paint_vertical(out,&super::vertical::box_paras(block,note_nos,placed.style),(x+bw*l+8.,y+h*tp+4.,(bw*(1.-l-r)-16.).max(8.),(h*(1.-tp-bt)-8.).max(8.)));
-                    return Ok(None);
+                    return Ok(vec![]);
                 }
                 if !matches!(t.shape,BoxShape::Rect|BoxShape::Ellipse|BoxShape::Line) {
                     // Gallery shapes: the body centred inside the shape's text inset.
@@ -517,10 +611,10 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                     let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);
                     let lines:Vec<_>=pages.inlines.get(&block.id).cloned().unwrap_or_default();let total:f32=lines.iter().map(|l|l.h_or(14.)).sum();let mut cy=iy+((ih-total)/2.).max(0.);
                     for l in &lines {let rich=super::render::slice_rich(&block.text,l.start..l.end);let rich=super::notes::display_text(&rich,note_nos.get(&block.id).copied().unwrap_or(1));paint_rich(out,&rich,&spec,(ix,cy,iw),PdfAlign::Center,l.h_or(14.));cy+=l.h_or(14.);}
-                    return Ok(None);
+                    return Ok(vec![]);
                 }
                 if t.shape!=BoxShape::Line {
-                    if let Some(lines)=pages.inlines.get(&block.id) {let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);let mut cy=y+4.;for l in lines {let rich=super::render::slice_rich(&block.text,l.start..l.end);let rich=super::notes::display_text(&rich,note_nos.get(&block.id).copied().unwrap_or(1));paint_rich(out,&rich,&spec,(x+8.,cy,(bw-16.).max(1.)),PdfAlign::Left,l.h_or(14.));cy+=l.h_or(14.);}return Ok(None);}
+                    if let Some(lines)=pages.inlines.get(&block.id) {let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);let mut cy=y+4.;for l in lines {let rich=super::render::slice_rich(&block.text,l.start..l.end);let rich=super::notes::display_text(&rich,note_nos.get(&block.id).copied().unwrap_or(1));paint_rich(out,&rich,&spec,(x+8.,cy,(bw-16.).max(1.)),PdfAlign::Left,l.h_or(14.));cy+=l.h_or(14.);}return Ok(vec![]);}
                     let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);let mut start=0;
                     for (i,line) in display.text.split('\n').enumerate() {
                         let mut rich=RichText::default();let part=super::render::slice_rich(&display,start..start+line.len());rich.text.push_str(&part.text);rich.runs.extend(part.runs);start+=line.len()+1;
@@ -531,43 +625,21 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
         }
         BlockKind::Chart(c) => out.items.extend(crate::charts::pdf_items(&c.chart,x,y,c.w.min(w),placed.h)),
         BlockKind::Divider => {
+            if let Some(tint) = layout::block_tint(block) { out.items.push(Item::Rect { x, y, w, h: placed.h, fill: Some(rgba(tint)), stroke: None }); }
             out.items.push(Item::Line { x0: x, y0: y + placed.h / 2., x1: x + w, y1: y + placed.h / 2., color: border, width: 1. });
         }
         BlockKind::Table(t) => {
-            // Column widths normalized to the placed width, mirroring the
-            // table's flex columns; equal heights per row.
-            let total: f32 = t.col_widths.iter().sum();
-            let n = t.ncols().max(1);
-            let widths: Vec<f32> = if total > 0. { t.col_widths.iter().map(|c| c / total * w).collect() } else { vec![w / n as f32; n] };
-            let rows = t.rows.len().max(1);
-            let heights=pages.table_rows.get(&block.id).cloned().unwrap_or_else(||vec![placed.h/rows as f32;rows]);
-            // 表格样式: fills, border colour, bold / coloured header text.
-            let look = block.ext.as_ref().and_then(|e| e.table.as_ref());
-            let table_line = look.and_then(|l| pureoffice_core::table_style::table_style(&l.style)).map_or(border, |d| palette::hex(d.border));
-            out.items.push(Item::Rect { x, y, w, h: placed.h, fill: None, stroke: Some(table_line) });
-            for r in 0..rows {
-                let mut cx = x;
-                let top = y + heights.iter().take(r).sum::<f32>();
-                for (c, cell) in t.rows[r].iter().enumerate() {
-                    let cw = widths.get(c).copied().unwrap_or(w / n as f32);
-                    if !cell.is_covered() {
-                        // A merged cell is as wide as its columns.
-                        let mw: f32 = widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum();
-                        let styled = look.map(|l| pureoffice_core::table_style::cell_look(t, l, r, c));
-                        let fill = cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0)).map(rgba).or_else(|| styled.and_then(|s| s.fill).map(palette::hex));
-                        out.items.push(Item::Rect { x: cx, y: top, w: mw, h: heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum(), fill, stroke: Some(table_line) });
-                        if cell.vertical {let ch:f32=heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum();let paras=super::vertical::cell_paras(cell,note_nos,styled.is_some_and(|s|s.bold),styled.and_then(|s|s.text));paint_vertical(out,&paras,(cx+5.,top+2.,(mw-10.).max(8.),(ch-4.).max(8.)));cx+=cw;continue;}
-                        let mut cy=top+3.;for b in &cell.blocks {let mut style=layout::run_style(&b.kind,0);if let Some(s)=styled {style.bold|=s.bold;style.ink=s.text;}let spec=super::render::spec_for(&style,1.);if let Some(lines)=pages.inlines.get(&b.id) {for l in lines {let text=super::render::slice_rich(&b.text,l.start..l.end);let text=super::notes::display_text(&text,note_nos.get(&b.id).copied().unwrap_or(1));paint_rich(out,&text,&spec,(cx+6.,cy,mw-12.),PdfAlign::Left,l.h_or(style.line));cy+=l.h_or(style.line);}}}
-                    }
-                    cx += cw;
-                }
-            }
+            let Some(part) = placed.part else { return paint_table(out, block, t, placed, (x, y, w), Seen::ALL, print) };
+            let mut warnings = paint_table(out, block, t, placed, (x, y, w), Seen { from: part.from, to: part.to, shift: part.head - part.from }, print)?;
+            if part.head > 0. { warnings.extend(paint_table(out, block, t, placed, (x, y, w), Seen { from: 0., to: part.head, shift: 0. }, print)?); }
+            return Ok(warnings);
         }
         BlockKind::Image { src, caption, crop, .. } => {
             if let Some(bytes) = image_bytes(src) {
                 let cap = caption.as_ref().filter(|c| !c.is_empty());
                 let (dx, dw, dh) = super::images::frame(block, w, placed.h - if cap.is_some() { super::images::CAPTION_H } else { 0. });
                 out.items.push(Item::Picture { bytes, x: x + dx, y, w: dw, h: dh, crop: super::images::pdf_crop_insets(*crop) });
+                if let Some(tint) = layout::block_tint(block) { out.items.push(Item::Rect { x: x + dx, y, w: dw, h: dh, fill: None, stroke: Some(rgba(tint)) }); }
                 if let Some(cap) = cap {
                     // Under the picture's middle, with the room the column leaves there.
                     let mid = dx + dw / 2.;
@@ -610,18 +682,20 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                 ty += 22.;
             }
         }
+        // An empty one, of which only the frame is to be seen.
+        BlockKind::Callout { .. } => {}
         _ => {
             // Everything else is a grey box like the screen's "—" / 分页符.
             let text = if matches!(block.kind, BlockKind::PageBreak) { crate::settings::text("分页符").to_string() } else { "—".to_string() };
-            out.items.push(Item::Rect { x, y, w, h: placed.h, fill: None, stroke: Some(border) });
+            out.items.push(Item::Rect { x, y, w, h: placed.h, fill: layout::block_tint(block).map(rgba), stroke: Some(border) });
             out.items.push(Item::Text { x, y: y + (placed.h - 11.) / 2., w, align: PdfAlign::Center, line: 0., spans: vec![Span { text, font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
         }
     }
-    Ok(None)
+    Ok(vec![])
 }
 
 /// Image bytes for a source: `data:` payloads decode inline, remote URLs are
-/// dropped (no network during export), library paths resolve via `export_path_in`.
+/// dropped (no network during export), library paths resolve via `own_file`.
 fn image_bytes(src: &str) -> Option<Vec<u8>> {
     if let Some(data) = src.strip_prefix("data:") {
         let (_, b64) = data.split_once(",")?;
@@ -631,7 +705,7 @@ fn image_bytes(src: &str) -> Option<Vec<u8>> {
         return None;
     }
     let root = super::docview::media_root();
-    let path = crate::store::export_path_in(&root, src)?;
+    let path = crate::store::own_file(&root, src)?;
     crate::store::read_bounded(&path, crate::store::EXPORT_FILE_LIMIT).ok()
 }
 
@@ -777,7 +851,7 @@ mod tests {
                 assert!(parsed.text(0).contains("OPEN ODD HEADER"), "titlePg={value}");
                 assert!(parsed.text(0).contains("OPEN ODD FOOTER"), "titlePg={value}");
             }
-            pages.pages[0].setup.title_page = true;
+            std::sync::Arc::make_mut(&mut pages.pages[0].setup).title_page = true;
             let (first_header, first_footer) = super::super::render::header_footer_lines_for_page(&pages.pages[0].setup, 1, total, pages.pages[0].section_first).unwrap();
             assert_eq!(first_header, vec!["OPEN FIRST HEADER NOT EXPECTED"]);
             assert!(first_footer.iter().all(String::is_empty));
@@ -1263,6 +1337,219 @@ mod tests {
             assert!(underline_diff > 0, "backend {backend} draws no insertion underline");
             assert!(strike_diff > 0, "backend {backend} draws no deletion strike");
         }
+    }
+
+    /// Numbers of two and three digits, and roman ones, stay on the line of their item and off its text.
+    #[test]
+    fn wide_list_numbers_print_on_one_line() {
+        let item = |seq, text: &str| Block::new(BlockKind::Ordered { seq }, RichText::plain(text));
+        let deep = item(None, "A").with_children(vec![item(None, "B").with_children((0..8).map(|_| item(None, "Z")).collect())]);
+        let blocks: Vec<Block> = [9, 14, 98, 107, 9999].into_iter().flat_map(|n| [item(Some(n), "Z"), item(None, "Z"), Block::text("Y")]).chain([deep]).collect();
+        let doc = Document { blocks, ..Default::default() };
+        let mut setup = crate::page::PageSetup::default();
+        setup.footer.page_number = false;
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        let painted = build(&doc, &setup, &pages, &[]).unwrap();
+        for bytes in [pdf::render(&painted).unwrap(), pureoffice_core::pdf_portable::render(&painted).unwrap()] {
+            let pdf = pureoffice_pdf::Pdf::open(bytes).unwrap();
+            let chars: Vec<_> = pdf.chars(0).into_iter().filter(|c| !c.text.trim().is_empty()).collect();
+            let mut shown = vec![];
+            for (i, z) in chars.iter().enumerate().filter(|(_, c)| c.text == "Z") {
+                let from = chars[..i].iter().rposition(|c| c.text.chars().all(char::is_uppercase)).map_or(0, |i| i + 1);
+                let marker = &chars[from..i];
+                assert!(marker.iter().all(|c| (c.y + c.h - z.y - z.h).abs() < 8.), "{:?}", marker.iter().map(|c| (&c.text, c.y)).collect::<Vec<_>>());
+                let end = marker.last().map(|c| c.x + c.w).unwrap();
+                assert!(end < z.x, "{end} runs into the text at {}", z.x);
+                shown.push(marker.iter().map(|c| c.text.as_str()).collect::<String>());
+            }
+            assert_eq!(shown, ["9.", "10.", "14.", "15.", "98.", "99.", "107.", "108.", "9999.", "10000.", "i.", "ii.", "iii.", "iv.", "v.", "vi.", "vii.", "viii."]);
+        }
+    }
+
+    /// The lines of an item that runs on to the next page stand below each other there too.
+    #[test]
+    fn an_item_keeps_its_indent_on_the_next_page() {
+        for kind in [BlockKind::Bullet, BlockKind::Todo { done: false }, BlockKind::Ordered { seq: Some(120) }] {
+            let doc = Document { blocks: vec![Block::text("Y"), Block::new(BlockKind::Bullet, RichText::plain("Y")).with_children(vec![Block::new(kind.clone(), RichText::plain("Z".repeat(6000)))])], ..Default::default() };
+            let setup = crate::page::PageSetup::default();
+            let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+            let painted = build(&doc, &setup, &pages, &[]).unwrap();
+            let lines = |page: &PagePaint| page.items.iter().filter_map(|i| match i { Item::Text { x, w, spans, .. } if spans[0].text.starts_with('Z') => Some((*x, *w)), _ => None }).collect::<Vec<_>>();
+            let first = lines(&painted.pages[0])[0];
+            assert!(painted.pages.len() > 1 && painted.pages.iter().all(|p| { let l = lines(p); !l.is_empty() && l.iter().all(|l| *l == first) }), "{kind:?}");
+            // One level in, where the 120th is "dp.".
+            assert_eq!(first.0, setup.margins.left + 18. + if matches!(kind, BlockKind::Ordered { .. }) { 27. } else { 18. });
+        }
+    }
+
+    /// Lists in a table cell have their markers, room for them and what is nested in them.
+    #[test]
+    fn lists_in_a_cell_print_their_markers() {
+        let item = |text: &str| Block::new(BlockKind::Ordered { seq: None }, RichText::plain(text));
+        let mut list: Vec<Block> = (0..10).map(|i| item(&format!("Z{i}"))).collect();
+        list[1].children = vec![item("ZA"), Block::new(BlockKind::Bullet, RichText::plain("ZB"))];
+        list.push(Block::text("ZT"));
+        let mut table = pureoffice_core::legacy::table_block(vec![vec!["".into(), "ZN".into()]]);
+        let BlockKind::Table(t) = &mut table.kind else { unreachable!() };
+        t.rows[0][0].blocks = list;
+        let doc = Document { blocks: vec![table], ..Default::default() };
+        let mut setup = crate::page::PageSetup::default();
+        setup.footer.page_number = false;
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        assert_eq!(pages.table_rows[&doc.blocks[0].id], [4. + 13. * layout::BODY_LINE + 12. * layout::CELL_RICH_GAP]);
+        let painted = build(&doc, &setup, &pages, &[]).unwrap();
+        let texts: Vec<(f32, f32, &str)> = painted.pages[0].items.iter().filter_map(|i| match i { Item::Text { x, y, spans, .. } => Some((*x - setup.margins.left - 6., *y, spans[0].text.as_str())), _ => None }).collect();
+        let shown: Vec<(&str, f32, f32)> = texts.windows(2).filter(|w| w[1].2.starts_with('Z') && !w[0].2.starts_with('Z')).map(|w| { assert_eq!(w[0].1, w[1].1); (w[0].2, w[0].0, w[1].0) }).collect();
+        assert_eq!(shown[..5], [("1.", 0., 27.), ("2.", 0., 27.), ("a.", 27., 45.), ("•", 27., 45.), ("3.", 0., 27.)]);
+        assert_eq!((shown.len(), shown[11]), (12, ("10.", 0., 27.)));
+        assert!(texts.iter().any(|t| (t.0, t.2) == (0., "ZT")));
+        // The same table without lines has them nowhere.
+        let lines = |doc: &Document| build(doc, &setup, &pages, &[]).unwrap().pages[0].items.iter().filter(|i| matches!(i, Item::Rect { stroke: Some(_), .. })).count();
+        let mut plain = doc.clone();
+        plain.blocks[0].ext_mut(|e| e.table = Some(crate::model::TableLook { style: pureoffice_core::table_style::PLAIN.into(), ..Default::default() }));
+        assert_eq!((lines(&doc), lines(&plain)), (3, 0));
+    }
+
+    /// A table in a cell takes its room there and is printed in it, with what is around it.
+    #[test]
+    fn a_table_in_a_cell_is_printed_in_it() {
+        let table = |cells: Vec<Vec<Block>>| {
+            let mut b = pureoffice_core::legacy::table_block(vec![vec!["".into(); cells.len()]; 2]);
+            let BlockKind::Table(t) = &mut b.kind else { unreachable!() };
+            for (c, blocks) in t.rows[0].iter_mut().zip(cells) { c.blocks = blocks; }
+            b
+        };
+        let inmost = table(vec![vec![Block::text("Zinmost")]]);
+        let inner = table(vec![vec![Block::text("Za")], vec![Block::text("Zb"), inmost]]);
+        let item = Block::new(BlockKind::Ordered { seq: None }, RichText::plain("Zitem"));
+        let outer = table(vec![vec![Block::text("Zleft")], vec![Block::text("Zbefore"), inner, item, Block::text("Zafter")]]);
+        let ids = { let t = |b: &Block| if let BlockKind::Table(t) = &b.kind { t.rows[0][1 % t.rows[0].len()].blocks.clone() } else { unreachable!() }; let inner = t(&outer)[1].clone(); [outer.id, inner.id, t(&inner)[1].id] };
+        let doc = Document { blocks: vec![outer], ..Default::default() };
+        let mut setup = crate::page::PageSetup::default();
+        setup.footer.page_number = false;
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        let (line, gap) = (layout::BODY_LINE, layout::CELL_RICH_GAP);
+        let heights = ids.map(|id| pages.table_rows[&id].clone());
+        let (inmost_h, inner_h) = (26f32.max(4. + line) + 26., 4. + line + gap + 26f32.max(4. + line) + 26. + 4. + 26.);
+        assert_eq!(heights[2].iter().sum::<f32>(), inmost_h);
+        assert_eq!(heights[1].iter().sum::<f32>(), inner_h);
+        assert_eq!(heights[0], [4. + 3. * line + inner_h + 4. + 3. * gap, 26.]);
+        let painted = build(&doc, &setup, &pages, &[]).unwrap();
+        let items = &painted.pages[0].items;
+        let at = |text: &str| { let mut all = items.iter().filter_map(|i| match i { Item::Text { x, y, spans, .. } if spans.first().is_some_and(|s| s.text == text) => Some((*x, *y)), _ => None }); let at = all.next().unwrap_or_else(|| panic!("{text}")); assert!(all.next().is_none(), "{text}"); at };
+        let (left, top, w) = (setup.margins.left, setup.margins.top, setup.content_w());
+        // Half the page, then half of what is left there, each time past the cell's edge.
+        let x = [left + 6., left + w / 2. + 6., left + w / 2. + 12., left + w / 2. + 6. + (w / 2. - 12.) / 2. + 6., left + w / 2. + 6. + (w / 2. - 12.) / 2. + 12.];
+        for (text, x) in [("Zleft", x[0]), ("Zbefore", x[1]), ("Za", x[2]), ("Zb", x[3]), ("Zinmost", x[4]), ("Zitem", x[1] + 18.), ("Zafter", x[1])] { assert!((at(text).0 - x).abs() < 0.01, "{text} {} {x}", at(text).0); }
+        assert_eq!(at("Zleft").1, at("Zbefore").1);
+        assert!((at("Zitem").1 - at("Zbefore").1 - line - gap - inner_h - 4. - gap).abs() < 0.01);
+        // Every box is inside the one around it.
+        let boxes: Vec<_> = items.iter().filter_map(|i| match i { Item::Rect { x, y, w, h, stroke: Some(_), .. } => Some((*x, *y, x + w, y + h)), _ => None }).collect();
+        assert_eq!(boxes.len(), 3 + 4 + 4 + 2);
+        assert!(boxes.iter().all(|b| b.0 >= left - 0.01 && b.1 >= top - 0.01 && b.2 <= left + w + 0.01 && b.3 <= boxes[0].3 + 0.01), "{boxes:?}");
+    }
+
+    /// A 引用 has its bar and a 高亮块 its field, edge and icon, on every page they are on, and no
+    /// line of their own; the text in them is clear of the bar, the icon and the edges.
+    #[test]
+    fn quotes_and_callouts_are_printed_with_their_bar_and_field() {
+        let texts = |tag: &str, n: usize| (0..n).map(|i| Block::text(&format!("{tag}{i};"))).collect::<Vec<_>>();
+        let quote = |tag: &str, n| Block::new(BlockKind::Quote, RichText::default()).with_children(texts(tag, n));
+        let callout = |tag: &str, n| Block::new(BlockKind::Callout { emoji: "Zicon".into(), bg: Some(crate::model::ColorName("light-blue".into())), border: None, text_color: Some(crate::model::ColorName("red".into())) }, RichText::default()).with_children(texts(tag, n));
+        let mut nested = callout("Zc", 60);
+        nested.children.insert(1, quote("Zq", 2));
+        let mut table = pureoffice_core::legacy::table_block(vec![vec!["".into(), "".into()]]);
+        let BlockKind::Table(t) = &mut table.kind else { unreachable!() };
+        t.rows[0][1].blocks = vec![callout("Zt", 1), Block::text("Zunder")];
+        let doc = Document { blocks: vec![Block::text("Zfirst"), quote("Zo", 1), Block::text("Zbetween"), nested, table], ..Default::default() };
+        let setup = crate::page::PageSetup::default();
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        let painted = build(&doc, &setup, &pages, &[]).unwrap();
+        type Rect = (f32, f32, f32, f32);
+        let (bar, field) = (rgba(Theme::quote_bar()), rgba(super::super::render::callout_colors(Some(&crate::model::ColorName("light-blue".into())), None).0));
+        let filled = |page: usize, color: pureoffice_core::palette::Rgba| painted.pages[page].items.iter().filter_map(|i| match i { Item::Rect { x, y, w, h, fill: Some(f), .. } if *f == color => Some((*x, *y, *w, *h)), _ => None }).collect::<Vec<Rect>>();
+        let text = |page: usize, text: &str| painted.pages[page].items.iter().find_map(|i| match i { Item::Text { x, y, spans, .. } if spans.first().is_some_and(|s| s.text.starts_with(text)) => Some((*x, *y, spans[0].color)), _ => None });
+        let (left, w) = (setup.margins.left, setup.content_w());
+        assert_eq!(painted.pages.len(), 3);
+
+        // The first 引用: one paragraph below the other, with a bar at its side.
+        let ys = ["Zfirst", "Zo0;", "Zbetween"].map(|t| text(0, t).unwrap().1);
+        let bars = filled(0, bar);
+        assert_eq!((bars.len(), bars[0].0, bars[0].2), (2, left, layout::QUOTE_BAR));
+        assert!(bars[0].1 <= ys[1] && bars[0].1 > ys[0] + 10. && bars[0].1 + bars[0].3 < ys[2] && ys[2] - ys[0] < 80., "{ys:?} {bars:?}");
+        assert_eq!(text(0, "Zo0;").unwrap().0, left + 18.);
+        // The 高亮块 goes over the page's end, with one icon, and the 引用 in it further in.
+        let fields = [0, 1, 2].map(|i| filled(i, field));
+        assert_eq!(fields.each_ref().map(Vec::len), [1, 1, 2]);
+        assert_eq!((fields[0][0].0, fields[0][0].2, fields[1][0].0, fields[1][0].2), (left, w, left, w));
+        assert_eq!([0, 1].map(|i| text(i, "Zicon").is_some()), [true, false]);
+        let (first, icon) = (text(0, "Zc0;").unwrap(), text(0, "Zicon").unwrap());
+        assert_eq!((first.0, icon.0, icon.1), (left + 36., left + layout::ICON.0, first.1));
+        assert_ne!(first.2, text(0, "Zfirst").unwrap().2, "in the colour of the 高亮块");
+        assert_eq!((bars[1].0, text(0, "Zq0;").unwrap().0), (left + 36., left + 54.));
+        for (page, f) in [0, 1, 2].map(|i| (i, fields[i][0])) {
+            for i in 0..60 { if let Some((x, y, _)) = text(page, &format!("Zc{i};")) { assert!(x > f.0 && y >= f.1 && y + layout::BODY_LINE <= f.1 + f.3 + 0.01, "{i} on {page}: {y} in {f:?}"); } }
+        }
+        // In a cell, clear of what follows.
+        let (f, inner, under) = (fields[2][1], text(2, "Zt0;").unwrap(), text(2, "Zunder").unwrap());
+        assert!(f.0 >= left + w / 2. && f.0 + f.2 <= left + w && inner.1 >= f.1 + 7.9 && inner.1 + layout::BODY_LINE <= f.1 + f.3 && f.1 + f.3 <= under.1, "{f:?} {inner:?} {under:?}");
+    }
+
+    /// A table longer than a page goes on on the next ones: every row once, the
+    /// heading row on each, a row taller than a page line by line, a merged cell
+    /// where its text is, and a footnote on the page that refers to it.
+    #[test]
+    fn a_long_table_is_printed_on_several_pages() {
+        let mut table = pureoffice_core::legacy::table_block((0..120).map(|r| vec![if r == 0 { "Zhead".into() } else { format!("Z{r};") }, "x".into()]).collect());
+        let id = table.id;
+        let BlockKind::Table(t) = &mut table.kind else { unreachable!() };
+        t.header_rows = 1;
+        t.rows[60][1].blocks = (0..70).map(|i| Block::text(&format!("Zline{i};"))).collect();
+        (t.rows[30][1].rowspan, t.rows[30][1].blocks) = (3, vec![Block::text("Zmerged")]);
+        for row in &mut t.rows[31..33] { row[1] = crate::model::TableCell::covered(); }
+        t.rows[100][0].blocks[0].text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(crate::model::InlineKind::Note(crate::model::NoteBody { end: false, body: RichText::plain("Znote") }))), ..Default::default() });
+        let doc = Document { blocks: vec![Block::text("Zbefore"), table, Block::text("Zafter")], ..Default::default() };
+        let mut setup = crate::page::PageSetup::default();
+        setup.footer.page_number = false;
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        let painted = build(&doc, &setup, &pages, &[]).unwrap();
+        let texts: Vec<Vec<(String, f32)>> = painted.pages.iter().map(|p| p.items.iter().filter_map(|i| match i { Item::Text { y, spans, .. } => Some((spans.iter().map(|s| s.text.as_str()).collect::<String>(), *y)), _ => None }).filter(|(t, _)| t.starts_with('Z')).collect()).collect();
+        let on = |text: &str| texts.iter().enumerate().flat_map(|(i, p)| p.iter().filter(|(t, _)| t.starts_with(text)).map(move |_| i)).collect::<Vec<_>>();
+        assert!(painted.pages.len() > 4, "{}", painted.pages.len());
+        assert_eq!(on("Zbefore"), [0]);
+        assert_eq!(on("Zafter"), [painted.pages.len() - 1]);
+        assert_eq!(on("Zhead"), (0..painted.pages.len()).collect::<Vec<_>>(), "on every page");
+        for r in 1..120 { assert_eq!(on(&format!("Z{r};")).len(), 1, "row {r}"); }
+        for i in 0..70 { assert_eq!(on(&format!("Zline{i};")).len(), 1, "line {i}"); }
+        assert!(on("Zline69;") > on("Zline0;"));
+        assert_eq!(on("Zmerged"), on("Z30;"));
+        assert_eq!((0..pages.len()).filter(|&i| !pages.pages[i].notes.is_empty()).collect::<Vec<_>>(), on("Z100;"));
+        // Nothing is below the text area, or above the heading row.
+        let (top, bottom) = (setup.margins.top, setup.margins.top + setup.content_h());
+        for (i, page) in texts.iter().enumerate() { assert!(page.iter().all(|(t, y)| *y >= top - 0.01 && *y < bottom && (i == 0 || t == "Zhead" || *y > top + 20.)), "page {i}"); }
+        // The page of what is in a cell is where it is, not where the table begins.
+        let core = crate::editor::core::Core::new(doc.clone());
+        let BlockKind::Table(t) = &core.table(id).map(|t| BlockKind::Table(t.clone())).unwrap() else { unreachable!() };
+        let page = |b: &Block| super::super::comment::anchor_location(&core, &pages, crate::editor::core::Pos::new(b.id, 0)).unwrap().0;
+        assert_eq!([page(&t.rows[1][0].blocks[0]), page(&t.rows[119][0].blocks[0]), page(&t.rows[60][1].blocks[69])], [on("Z1;")[0], on("Z119;")[0], on("Zline69;")[0]]);
+    }
+
+    /// A picture, a text box and a line in a cell are printed there.
+    #[test]
+    fn a_picture_in_a_cell_is_printed_in_it() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let image = Block::new(BlockKind::Image { src_kind: "src".into(), src: png.into(), width: Some(60.), height: Some(40.), caption: None, crop: None, wrap: None }, Default::default());
+        let mut table = pureoffice_core::legacy::table_block(vec![vec!["Za".into(), "Zb".into()]]);
+        let id = table.id;
+        if let BlockKind::Table(t) = &mut table.kind { t.rows[0][1].blocks.extend([image, Block::new(BlockKind::Divider, Default::default()), Block::text("Zend")]); }
+        let doc = Document { blocks: vec![table], ..Default::default() };
+        let setup = crate::page::PageSetup::default();
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        assert_eq!(pages.table_rows[&id], [4. + 2. * layout::BODY_LINE + 40. + 14. + 3. * layout::CELL_RICH_GAP]);
+        let items = &build(&doc, &setup, &pages, &[]).unwrap().pages[0].items;
+        let picture = items.iter().find_map(|i| match i { Item::Picture { x, y, w, h, .. } => Some((*x, *y, *w, *h)), _ => None }).unwrap();
+        assert_eq!(picture, (setup.margins.left + setup.content_w() / 2. + 6., setup.margins.top + 3. + layout::BODY_LINE + layout::CELL_RICH_GAP, 60., 40.));
+        assert!(items.iter().any(|i| matches!(i, Item::Line { x0, y0, .. } if *x0 == picture.0 && *y0 > picture.1 + 40.)));
     }
 
     #[test]

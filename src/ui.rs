@@ -923,3 +923,47 @@ pub(crate) fn checkbox(on: bool) -> Div {
         .when(on, |d| d.bg(Theme::primary()).child(icon("todo-check", 12., Theme::bg_body())))
         .when(!on, |d| d.border_1().border_color(Theme::todo_box()).bg(crate::theme::raised(Theme::bg_body())))
 }
+
+/// How far out of sight the items of a long list are still drawn.
+const NEAR: f32 = 200.;
+
+/// The items (`heights`, `gap` apart, `pad` above and below them all) in sight
+/// or near it, with `view` px of the list showing from `top`. A list that just
+/// got shorter can be scrolled past its end: it goes back there as it paints.
+pub fn in_sight(heights: &[f32], pad: f32, gap: f32, top: f32, view: f32) -> std::ops::Range<usize> {
+    let content = 2. * pad + heights.iter().map(|h| h + gap).sum::<f32>() - gap;
+    let top = top.min(content - view).max(0.);
+    let (mut y, mut from, mut to) = (pad, None, 0);
+    for (i, h) in heights.iter().enumerate() {
+        if y + h > top - NEAR && y < top + view + NEAR { from.get_or_insert(i); to = i + 1; }
+        y += h + gap;
+    }
+    from.unwrap_or(0)..to
+}
+
+/// The height of a line of `size` px text where the view being rendered goes.
+pub fn line_h(size: f32, window: &Window) -> f32 {
+    window.text_style().line_height.to_pixels(px(size).into(), window.rem_size()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn in_sight_covers_the_view_wherever_it_is() {
+        let (heights, pad, gap) = ([1000., 700., 1000., 400., 1000.], 22., 20.);
+        let tops: Vec<f32> = heights.iter().scan(pad, |y, h| { let at = *y; *y += h + gap; Some(at) }).collect();
+        let content = tops[4] + 1000. + pad;
+        for view in [300., 900., 5000.] {
+            for top in (-200..9000).step_by(50).map(|t| t as f32) {
+                let got = super::in_sight(&heights, pad, gap, top, view);
+                // Where the list shows once it is painted.
+                let shown = top.clamp(0., (content - view).max(0.));
+                for i in 0..5 { assert!(got.contains(&i) || tops[i] + heights[i] <= shown || tops[i] >= shown + view, "item {i} at {top}, {view} high"); }
+                assert!(!got.is_empty());
+            }
+        }
+        let near = |top, view| super::in_sight(&heights, pad, gap, top, view);
+        assert_eq!((near(0., 700.), near(2000., 100.), near(1e6, 100.)), (0..1, 2..3, 4..5));
+        assert_eq!(super::in_sight(&[], pad, gap, 0., 700.), 0..0);
+    }
+}

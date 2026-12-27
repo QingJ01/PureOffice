@@ -14,8 +14,7 @@ use crate::{
 use super::common::broadcast_text;
 use crate::number_format::parse_finite_number;
 
-fn format_thousands(n: u64) -> String {
-    let s = n.to_string();
+fn format_thousands(s: &str) -> String {
     let mut result = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().rev().enumerate() {
         if i > 0 && i % 3 == 0 {
@@ -26,38 +25,66 @@ fn format_thousands(n: u64) -> String {
     result.chars().rev().collect()
 }
 
+/// pureoffice: from here on a u64 is too small for the digits.
+const MAX_DIGITS: f64 = 18_446_744_073_709_551_616.0;
+
+/// pureoffice: more decimals are a #VALUE! in Excel. Rust panics from 65536 on.
+const MAX_DECIMALS: i32 = 127;
+
+/// pureoffice: the digits before and after the decimal point of a number that has
+/// more than a u64 can hold. As everywhere only the first 15 are not zero.
+fn long_digits(abs_value: f64, decimals: usize) -> (String, String) {
+    let text = format!("{abs_value:.14e}");
+    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let mut digits = digits.replace('.', "");
+    if exponent < 0 {
+        digits.insert_str(0, &"0".repeat(exponent.unsigned_abs() as usize));
+    }
+    let whole = exponent.max(0) as usize + 1;
+    let missing = (whole + decimals).saturating_sub(digits.len());
+    digits.push_str(&"0".repeat(missing));
+    (digits[..whole].to_string(), digits[whole..whole + decimals].to_string())
+}
+
 /// Formats a non-negative f64 with the given decimal places and optional thousands separator.
 /// Returns the formatted string without sign.
 fn format_abs(abs_value: f64, decimals: i32, use_thousands: bool) -> String {
     if decimals >= 0 {
         let factor = 10f64.powi(decimals);
         let rounded = (abs_value * factor).round() / factor;
-        let int_part = rounded.floor() as u64;
-        let int_str = if use_thousands {
-            format_thousands(int_part)
+        let frac_digits = ((rounded - rounded.floor()) * factor).round();
+        let width = decimals as usize;
+        let (int_str, frac_str) = if rounded < MAX_DIGITS && frac_digits < MAX_DIGITS {
+            let frac_digits = frac_digits as u64;
+            ((rounded.floor() as u64).to_string(), format!("{frac_digits:0>width$}"))
         } else {
-            int_part.to_string()
+            long_digits(abs_value, width)
+        };
+        let int_str = if use_thousands {
+            format_thousands(&int_str)
+        } else {
+            int_str
         };
         if decimals == 0 {
             int_str
         } else {
-            let frac = rounded - rounded.floor();
-            let frac_digits = (frac * factor).round() as u64;
-            format!(
-                "{}.{:0>width$}",
-                int_str,
-                frac_digits,
-                width = decimals as usize
-            )
+            format!("{int_str}.{frac_str}")
         }
     } else {
         // Negative decimals: round to 10^(-decimals) places
-        let factor = 10f64.powi(-decimals);
-        let rounded = ((abs_value / factor).round() * factor) as u64;
-        if use_thousands {
-            format_thousands(rounded)
+        let factor = 10f64.powi(decimals.saturating_neg());
+        let rounded = (abs_value / factor).round() * factor;
+        // NaN is what a factor that is infinite gives
+        let rounded = if rounded >= MAX_DIGITS {
+            long_digits(rounded, 0).0
         } else {
-            rounded.to_string()
+            (rounded as u64).to_string()
+        };
+        if use_thousands {
+            format_thousands(&rounded)
+        } else {
+            rounded
         }
     }
 }
@@ -81,6 +108,9 @@ impl<'a> Model<'a> {
         } else {
             2
         };
+        if decimals > MAX_DECIMALS {
+            return CalcResult::new_error(Error::VALUE, cell, "Too many decimals".to_string());
+        }
         let formatted = format_abs(value.abs(), decimals, true);
         let result = if value < 0.0 {
             format!("(${})", formatted)
@@ -115,6 +145,9 @@ impl<'a> Model<'a> {
         } else {
             false
         };
+        if decimals > MAX_DECIMALS {
+            return CalcResult::new_error(Error::VALUE, cell, "Too many decimals".to_string());
+        }
         let use_thousands = !no_commas;
         let formatted = format_abs(value.abs(), decimals, use_thousands);
         let result = if value < 0.0 {

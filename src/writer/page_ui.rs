@@ -106,11 +106,11 @@ impl WriterView {
         }
     }
 
-    /// Store a picked picture under the library's assets; its `src`.
+    /// Store a picked picture under the app's assets; its `src`.
     fn image_src_of(&self, p: &std::path::Path) -> Option<String> {
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png").to_string();
-        let block = std::fs::read(p).ok().and_then(|b| crate::editor::image::image_block_from(&b, &ext).ok())?;
-        match block.kind { BlockKind::Image { src, .. } => Some(src), _ => None }
+        let block = std::fs::read(p).ok().and_then(|b| crate::editor::image::image_block_in(&super::docview::media_root().join("assets"), &b, &ext).ok())?;
+        match block.into_data().kind { BlockKind::Image { src, .. } => Some(src), _ => None }
     }
 
     /// 水印 › 自定义水印…

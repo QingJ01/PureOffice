@@ -119,9 +119,7 @@ impl Workbook {
         if v.parse::<f64>().is_err() { return Err("不是数字 / Not a number".into()) }
         let area = calc::expressions::types::Area { sheet, row: r, column: c, width: 1, height: 1 };
         if self.model.get_cell_style(sheet, r, c)?.num_fmt == "@" { self.model.update_range_style(&area, "num_fmt", "general")?; }
-        self.model.set_user_input(sheet, r, c, &v)?;
-        self.auto_evaluate();
-        Ok(())
+        self.evaluate_once(|w| w.model.set_user_input(sheet, r, c, &v))
     }
 
     /// 显示公式 of a sheet (saved as `sheetView showFormulas`).

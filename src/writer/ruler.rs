@@ -153,7 +153,7 @@ impl WriterView {
         let g = self.ruler_geom();
         let drag = self.ruler_drag;
         let cell = self.ruler_bounds.clone();
-        let max_w = self.pages.pages.iter().map(|p| p.setup.size_px().0).fold(self.page_setup().size_px().0, f32::max);
+        let max_w = self.largest_page().0;
         let z = zoom;
         // Numbers every centimetre, counted from the left margin both ways.
         let mut labels = vec![];

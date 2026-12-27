@@ -113,7 +113,7 @@ impl Ext {
 }
 
 /// What [`Workbook::open`](crate::Workbook::open) reads for these features.
-pub(crate) fn read(pkg: &pureoffice_opc::Package, model: &crate::UserModel) -> Ext {
+pub(crate) fn read(pkg: &pureoffice_opc::Package, model: &crate::UserModel, aside: &crate::cells::Aside) -> Ext {
     let sheets: Vec<String> = model.get_worksheets_properties().into_iter().map(|p| p.name).collect();
     let mut x = Ext { drawings: crate::drawings::read(pkg), ..Default::default() };
     if let Some(main) = pkg.main_part() {
@@ -132,7 +132,7 @@ pub(crate) fn read(pkg: &pureoffice_opc::Package, model: &crate::UserModel) -> E
             if s != SheetExt::default() { x.sheets.insert(name, s); }
         }
     }
-    crate::protection::read(pkg, &mut x);
+    crate::protection::read(pkg, aside, &mut x);
     crate::tables::read(pkg, &mut x);
     crate::sparklines::read(pkg, &mut x);
     crate::slicers::read(pkg, &mut x);
@@ -140,15 +140,16 @@ pub(crate) fn read(pkg: &pureoffice_opc::Package, model: &crate::UserModel) -> E
     x
 }
 
-/// Saving: after the charts, which share the drawing parts.
-pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &crate::Workbook) {
+/// Saving: after the charts, which share the drawing parts. `rows` has the
+/// cells of the sheets, for those that need them.
+pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &crate::Workbook, rows: &mut crate::cells::Rows) {
     crate::drawings::apply(pkg, wb);
     crate::printing::apply(pkg, wb);
-    crate::protection::apply(pkg, wb);
-    crate::outline::apply(pkg, wb);
+    crate::protection::apply(pkg, wb, rows);
+    crate::outline::apply(pkg, wb, rows);
     crate::tables::apply(pkg, wb);
     crate::audit::apply(pkg, wb);
-    crate::whatif::apply(pkg, wb);
+    crate::whatif::apply(pkg, wb, rows);
     crate::sparklines::apply(pkg, wb);
     crate::slicers::apply(pkg, wb);
     crate::panes::apply(pkg, wb);

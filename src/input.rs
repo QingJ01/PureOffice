@@ -102,6 +102,8 @@ pub struct TextField {
     marked: Option<Range<usize>>,
     placeholder: Placeholder,
     cache: LayoutCache,
+    /// Keeps `cache` for a field of several lines.
+    lines: crate::editor::field::FieldLines,
     scroll: ScrollHandle,
     scroll_caret_pending: bool,
     scroll_caret_generation: u64,
@@ -160,6 +162,7 @@ impl TextField {
             marked: None,
             placeholder: placeholder.into(),
             cache: Default::default(),
+            lines: Default::default(),
             scroll: ScrollHandle::new(),
             scroll_caret_pending: false,
             scroll_caret_generation: 0,
@@ -269,11 +272,22 @@ impl TextField {
     }
 
     fn prev(&self, o: usize) -> usize {
-        self.text.grapheme_indices(true).rev().find_map(|(i, _)| (i < o).then_some(i)).unwrap_or(0)
+        let (from, near) = self.near(o);
+        near.grapheme_indices(true).rev().find_map(|(i, _)| (from + i < o).then_some(from + i)).unwrap_or(from)
     }
 
     fn next(&self, o: usize) -> usize {
-        self.text.grapheme_indices(true).find_map(|(i, _)| (i > o).then_some(i)).unwrap_or(self.text.len())
+        let (from, near) = self.near(o);
+        near.grapheme_indices(true).find_map(|(i, _)| (from + i > o).then_some(from + i)).unwrap_or(from + near.len())
+    }
+
+    /// The line around `o` with its line break, and the break before `o` with
+    /// the line it ends: no character reaches out of that. And where it starts.
+    fn near(&self, o: usize) -> (usize, &str) {
+        let before = &self.text[..self.text.floor_char_boundary(o)];
+        let from = before.strip_suffix('\n').unwrap_or(before).rfind('\n').map_or(0, |i| i + 1);
+        let to = self.text[before.len()..].find('\n').map_or(self.text.len(), |i| before.len() + i + 1);
+        (from, &self.text[from..to])
     }
 
     fn replace(&mut self, range: Range<usize>, s: &str, cx: &mut Context<Self>) {
@@ -495,14 +509,21 @@ impl TextField {
 
     // utf16 helpers
     fn to16(&self, o: usize) -> usize {
-        self.text[..o.min(self.text.len())].encode_utf16().count()
+        utf16_len(&self.text.as_bytes()[..o.min(self.text.len())])
     }
 
     fn from16(&self, o16: usize) -> usize {
-        let mut n = 0;
-        for (i, ch) in self.text.char_indices() {
+        // Whole blocks first: this runs on every key, and a file has megabytes.
+        let (mut n, mut at) = (0, 0);
+        while at < self.text.len() {
+            let to = self.text.floor_char_boundary(at + 4096);
+            let more = utf16_len(&self.text.as_bytes()[at..to]);
+            if n + more >= o16 { break }
+            (n, at) = (n + more, to);
+        }
+        for (i, ch) in self.text[at..].char_indices() {
             if n >= o16 {
-                return i;
+                return at + i;
             }
             n += ch.len_utf16();
         }
@@ -595,6 +616,11 @@ impl EntityInputHandler for TextField {
     }
 }
 
+/// UTF-16 units of UTF-8 text: one per character, two for those of four bytes.
+fn utf16_len(s: &[u8]) -> usize {
+    s.chunks(255).map(|c| c.iter().map(|&b| (b as i8 >= -0x40) as u8).sum::<u8>() as usize + c.iter().map(|&b| (b >= 0xF0) as u8).sum::<u8>() as usize).sum()
+}
+
 /// Dots in place of each character, keeping every character's UTF-8 width
 /// so the caret and selection offsets still line up.
 fn masked(text: &str) -> String {
@@ -643,7 +669,12 @@ impl Render for TextField {
         spec.color = self.ink(self.color);
         spec.wrap = self.wrap;
         spec.mono = self.mono;
-        let el = RichTextElement {
+        let selection = (focused && !self.sel.is_empty()).then(|| self.sel.clone());
+        let show_caret = focused && !self.hide_caret && self.sel.is_empty();
+        let el = if self.multiline && !self.text.is_empty() && !self.mask {
+            self.lines.sync(self.id, &self.cache, &self.text, self.marked.as_ref(), &spec, window);
+            self.lines.element(self.id, &self.cache, &spec, self.align, selection, show_caret.then(|| self.cursor())).into_any_element()
+        } else { self.lines.forget(); RichTextElement {
             id: self.id,
             text: RichText::plain(if self.mask { masked(&self.text) } else { self.text.clone() }),
             spec,
@@ -651,16 +682,16 @@ impl Render for TextField {
             placeholder: Some(self.placeholder.text(crate::settings::english())),
             placeholder_color: Some(self.ink(self.placeholder_color)),
             placeholder_dx: 0.,
-            selection: (focused && !self.sel.is_empty()).then(|| self.sel.clone()),
+            selection,
             caret: Some(self.cursor()),
             marked: self.marked.clone(),
             cache: self.cache.clone(),
-            show_caret: focused && !self.hide_caret && self.sel.is_empty(),
+            show_caret,
             highlight: None,
             found: vec![],
             eq_counter: 0,
             button_edit: None,
-        };
+        }.into_any_element() };
         let entity = cx.entity();
         let focus = self.focus.clone();
         let pointer_hidden = self.pointer_hidden;
@@ -674,7 +705,7 @@ impl Render for TextField {
         let content = if self.scroll_y {
             div().id(("text-field-content", self.id.0)).debug_selector(|| "text-field-scroll-content".into()).child(el).into_any_element()
         } else {
-            el.into_any_element()
+            el
         };
         let field = div()
             .id(("text-field", self.id.0))
@@ -768,6 +799,29 @@ mod tests {
         cx.simulate_keystrokes("ctrl-end");
         cx.simulate_keystrokes("y");
         field.update(cx, |field, _| assert_eq!(field.text, "xAlpha\nBetay"));
+    }
+
+    #[gpui::test]
+    fn neighbours_and_utf16_offsets_match_a_scan_of_the_whole_text(cx: &mut gpui::TestAppContext) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let (field, cx) = cx.add_window_view(|_, cx| TextField::new("", cx));
+        let near = "a\n\n字é\r\n👍🏽🇨🇳🇨\n\n\u{301}x";
+        // The second one is longer than a block of the UTF-16 count.
+        for text in [near.to_string(), format!("{near}{}{near}", "中文 text 👍\n".repeat(900)), String::new(), "\n".into()] {
+            field.update(cx, |field, _| {
+                field.text = text.clone();
+                let all: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).chain([text.len()]).collect();
+                let mut n16 = 0;
+                for (o, c) in text.char_indices().chain([(text.len(), 'x')]).filter(|(o, _)| *o < 60 || *o > 4000 && *o < 4200 || *o + 60 > text.len()) {
+                    assert_eq!(field.prev(o), all.iter().rev().find(|i| **i < o).copied().unwrap_or(0), "before {o}");
+                    assert_eq!(field.next(o), all.iter().find(|i| **i > o).copied().unwrap_or(text.len()), "after {o}");
+                    n16 = n16.max(text[..o].encode_utf16().count());
+                    assert_eq!((field.to16(o), field.from16(n16)), (n16, o));
+                    if c.len_utf16() == 2 { assert_eq!(field.from16(n16 + 1), o + 4, "inside a pair"); }
+                }
+                assert_eq!(field.from16(usize::MAX), text.len());
+            });
+        }
     }
 
     /// A field made in one look and language and still there in the other.

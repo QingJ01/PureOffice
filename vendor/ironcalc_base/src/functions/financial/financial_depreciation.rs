@@ -7,7 +7,7 @@ use crate::{
     model::Model,
 };
 
-use super::accrint::acc_days_between;
+use super::{accrint::acc_days_between, LONG_SCHEDULE};
 
 // ---------------------------------------------------------------------------
 // VDB / AMORDEGRC / AMORLINC
@@ -23,6 +23,9 @@ use super::accrint::acc_days_between;
 // optionally switching to straight line when that yields a larger amount,
 // and prorates the contribution of the period that contains the fractional
 // part of `period`.
+//
+// pureoffice: long schedules start at the last period, see `vdb_depr_after`. The
+// periods are f64, as i64 numbers from 10^19 on are all the same.
 fn vdb_total_depr(
     cost: f64,
     salvage: f64,
@@ -32,14 +35,18 @@ fn vdb_total_depr(
     straight_line: bool,
 ) -> f64 {
     let frac = period - period.trunc();
-    let int_period = period.trunc() as i64;
-    let int_life = life.trunc() as i64;
+    let int_period = period.trunc();
+    let int_life = life.trunc();
 
     let ddb_formula = |tot: f64| ((cost - tot) * (factor / life)).min(cost - salvage - tot);
     let sln_formula = |tot: f64, a_period: f64| (cost - tot - salvage) / (life - a_period);
 
     let mut tot_depr = 0.0;
     let mut per = 0.0_f64;
+    if int_period > LONG_SCHEDULE {
+        per = int_period - 1.0;
+        tot_depr = vdb_depr_after(cost, salvage, life, per, factor, straight_line);
+    }
     loop {
         let ddb_depr = ddb_formula(tot_depr);
         let sln_depr = sln_formula(tot_depr, per);
@@ -47,9 +54,9 @@ fn vdb_total_depr(
         let depr = if is_sln { sln_depr } else { ddb_depr };
         let new_total = tot_depr + depr;
 
-        if int_period == 0 {
+        if int_period == 0.0 {
             return new_total * frac;
-        } else if per.trunc() as i64 == int_period - 1 {
+        } else if per == int_period - 1.0 {
             let ddb_next = ddb_formula(new_total);
             let sln_next = sln_formula(new_total, per + 1.0);
             let is_sln_next = straight_line && ddb_next < sln_next;
@@ -68,6 +75,55 @@ fn vdb_total_depr(
             per += 1.0;
         }
     }
+}
+
+// pureoffice: `tot_depr` of `vdb_total_depr` after so many whole periods.
+fn vdb_depr_after(
+    cost: f64,
+    salvage: f64,
+    life: f64,
+    periods: f64,
+    factor: f64,
+    straight_line: bool,
+) -> f64 {
+    let rate = factor / life;
+    let available = cost - salvage;
+    let declining = |periods: f64| {
+        if periods == 0.0 {
+            0.0
+        } else if rate >= 1.0 {
+            available
+        } else {
+            (-cost * (periods * (-rate).ln_1p()).exp_m1()).min(available)
+        }
+    };
+    let is_straight = |period: f64| {
+        let tot = declining(period);
+        ((cost - tot) * rate).min(available - tot) < (available - tot) / (life - period)
+    };
+    // Once it pays to switch it does so for good. If it does not in the last period
+    // it never did: the book value got to the salvage value before
+    let (mut before, mut switch) = (0.0, periods - 1.0);
+    if !straight_line {
+        return declining(periods);
+    } else if is_straight(0.0) {
+        switch = 0.0;
+    } else if !is_straight(switch) {
+        return declining(periods);
+    }
+    loop {
+        let middle = (before + (switch - before) / 2.0).floor();
+        if middle <= before || middle >= switch {
+            break;
+        }
+        if is_straight(middle) {
+            switch = middle;
+        } else {
+            before = middle;
+        }
+    }
+    let tot = declining(switch);
+    tot + (periods - switch) * ((available - tot) / (life - switch))
 }
 
 fn vdb_depr_between(
@@ -97,9 +153,15 @@ pub(super) fn db_depreciation(cost: f64, salvage: f64, life: f64, period: f64, m
     }
     // Accumulate the declining balance through the period before the one asked.
     for _ in 2..int_period {
+        let before = accumulated;
         accumulated += (cost - accumulated) * rate;
+        // pureoffice: from here on it stays as it is. The rate is 0 or at least 0.001,
+        // so that is after a million periods at the latest
+        if accumulated == before || accumulated.is_nan() {
+            break;
+        }
     }
-    if int_period == int_life + 1 {
+    if int_life.checked_add(1) == Some(int_period) {
         (cost - accumulated) * rate * (12.0 - month) / 12.0
     } else {
         (cost - accumulated) * rate
@@ -237,14 +299,18 @@ fn amor_linc(
     // still available, period after period.
     let mut depr = rate * cost;
     let mut avail = cost - salvage - first_depr;
-    let mut counted = 1.0;
-    while counted <= period {
+    let mut periods = period.floor();
+    // pureoffice: all but the last one at once
+    if periods > LONG_SCHEDULE {
+        avail = (avail - (periods - 1.0) * depr).max(0.0);
+        periods = 1.0;
+    }
+    for _ in 0..periods as i64 {
         if depr > avail {
             depr = avail;
         }
         let avail_temp = avail - depr;
         avail = if avail_temp < 0.0 { 0.0 } else { avail_temp };
-        counted += 1.0;
     }
     Ok(depr)
 }
@@ -305,7 +371,16 @@ fn amor_degrc(
     let mut depr = 0.0;
     let mut depr_rate = depr_r;
     let mut remain_cost = cost - first_depr;
-    while counted <= period {
+    let mut periods = period.floor();
+    // pureoffice: up to the last few at once. Below the salvage value nothing is left
+    // to depreciate, how far below does not matter
+    if periods > LONG_SCHEDULE {
+        let skipped = (periods - 1.0).min(asset_life - 4.0);
+        remain_cost *= (skipped * (-depr_rate).ln_1p()).exp();
+        counted += skipped;
+        periods = (periods - skipped).max(1.0);
+    }
+    for _ in 0..periods as i64 {
         counted += 1.0;
         let calc_t = asset_life - counted;
         let depr_temp = if amor_are_equal(calc_t, 2.0) {

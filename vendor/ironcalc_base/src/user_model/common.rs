@@ -304,6 +304,22 @@ impl<'a> UserModel<'a> {
         self.model.to_bytes()
     }
 
+    /// pureoffice: makes this the model `snapshot.restore()` gives, by putting
+    /// back only the cells that differ where that is all there is to do. If it
+    /// fails nothing has changed.
+    pub fn restore(&mut self, snapshot: &crate::Snapshot, language_id: &'a str) -> Result<(), String> {
+        if !snapshot.restore_cells(&mut self.model)? {
+            *self = snapshot.restore(language_id)?;
+            return Ok(());
+        }
+        self.history = History::default();
+        self.send_queue = vec![];
+        self.pause_evaluation = false;
+        self.model.evaluation.paused = false;
+        self.view = WorkbookView::default();
+        Ok(())
+    }
+
     /// Returns the internal model
     pub fn get_model(&self) -> &Model<'_> {
         &self.model
@@ -394,6 +410,12 @@ impl<'a> UserModel<'a> {
     /// * [UserModel::pause_evaluation]
     pub fn evaluate(&mut self) {
         self.model.evaluate()
+    }
+
+    /// pureoffice: evaluates every formula, whatever changed. See
+    /// [Model::evaluate_all].
+    pub fn evaluate_all(&mut self) {
+        self.model.evaluate_all()
     }
 
     /// pureoffice: the workbook's tables. See [Model::set_tables].

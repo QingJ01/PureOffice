@@ -58,6 +58,7 @@ scripts/package.sh
 - `src/` —— GPUI 界面（`office/` 外壳+首页，`writer/` 分页写作器，`editor/` 笔记编辑器）
 - `crates/core/` —— `pureoffice_core`：文档模型、DocxXML、DOCX / DOC / RTF / ODT、PDF 导出、打印（无 GPUI 依赖）
 - `crates/opc/`、`crates/sheet/`、`crates/slides/`、`crates/pdf/`、`crates/spell/` —— OPC 与格式识别、表格、演示、PDF 渲染、拼写检查引擎
+- `crates/perf/`、`tools/perf/` —— 引擎和窗口的耗时测量，见 [性能测试](docs/PERFORMANCE.md)
 - `src/office/`、`src/ribbon.rs`、`src/fluent.rs` —— 外壳、Ribbon 框架、Fluent token
 - `src/sheet/`、`src/slides/`、`src/pdfview/`、`src/mdview/` —— 各组件视图
 - `assets/` —— 模板、图标、主题

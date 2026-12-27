@@ -44,9 +44,14 @@ use std::sync::Arc;
 
 use crate::calc_result::CalcResult;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
+use crate::dependencies::Dependencies;
 use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::exact_lookup::LookupIndexes;
+use crate::functions::running_totals::RangeTotals;
+use crate::incremental::Results;
 use crate::model::Model;
+use crate::sheet_data::stamp::unique;
 use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
@@ -81,7 +86,7 @@ pub(crate) type KeyBuild = std::hash::BuildHasherDefault<KeyHasher>;
 /// `(sheet, row, column)`: a position in the workbook.
 pub(crate) type CellKey = (u32, i32, i32);
 
-fn key(cell: CellReferenceIndex) -> CellKey {
+pub(crate) fn key(cell: CellReferenceIndex) -> CellKey {
     (cell.sheet, cell.row, cell.column)
 }
 
@@ -402,6 +407,12 @@ pub(crate) struct Evaluation {
     /// formatting at load time, formula helpers) there is no driver to restart
     /// anything, so cells are simply evaluated on demand.
     pub(crate) in_pass: bool,
+    /// pureoffice: the pass evaluates some of the formulas only. No array may
+    /// spill in it.
+    pub(crate) partial: bool,
+    /// pureoffice: in this pass an array of a fixed area made cells that were
+    /// not there. A formula may have read one as empty before.
+    pub(crate) made_cells: bool,
     /// Number of restarts the last `evaluate()` needed. For tests and tuning.
     pub(crate) restarts_in_last_evaluation: u32,
     /// Number of formulas running right now, that is the depth of the
@@ -421,9 +432,36 @@ pub(crate) struct Evaluation {
     /// restart, the cells stay on `stack`, still `Evaluating`, to be run again
     /// from the top once the recursion has unwound.
     pub(crate) unwinding: bool,
+    /// pureoffice: indexes for exact lookups, of the current pass only.
+    pub(crate) lookups: LookupIndexes,
+    /// pureoffice: running totals and indexes for criteria, likewise.
+    pub(crate) totals: RangeTotals,
+    /// pureoffice: the last used row and column of the sheets, as asked for in
+    /// the current pass. Working them out walks the whole sheet, and a lookup
+    /// in a whole column asks every time. Only an array that writes its cells
+    /// changes them during a pass.
+    pub(crate) used_area: HashMap<u32, (i32, i32)>,
     /// pureoffice: evaluation is paused. What evaluates on its own, such as a
     /// new or renamed sheet, then keeps the results there are.
     pub(crate) paused: bool,
+    /// pureoffice: what the results in the cells are results of, if every
+    /// formula has one. See `incremental.rs`.
+    pub(crate) results: Option<Results>,
+    /// pureoffice: how many formulas the last evaluation found it had to run,
+    /// `None` if it ran all of them. For tests and tuning.
+    pub(crate) formulas_run: Option<usize>,
+    /// pureoffice: what runs is a rule of conditional formatting or data
+    /// validation, not the formula of a cell, unless there is one on `stack`.
+    pub(crate) is_rule: bool,
+    /// pureoffice: which model this is of, for `Snapshot`.
+    pub(crate) lineage: u64,
+    /// See `check_against_a_full_evaluation`.
+    #[cfg(test)]
+    pub(crate) is_copy: bool,
+    /// See `check_read`.
+    #[cfg(test)]
+    pub(crate) checked:
+        HashMap<(u32, i32), (Arc<crate::expressions::parser::Node>, crate::dependencies::Reads)>,
 }
 
 /// How deep the recursion may go when nobody has said otherwise, in formulas
@@ -468,13 +506,26 @@ impl Default for Evaluation {
             seen_ranges: Vec::new(),
             restart: None,
             in_pass: false,
+            partial: false,
+            made_cells: false,
             restarts_in_last_evaluation: 0,
             depth: 0,
             max_depth: default_max_depth(),
             max_stack: DEFAULT_MAX_STACK,
             stack_base: 0,
             unwinding: false,
+            lookups: LookupIndexes::default(),
+            totals: RangeTotals::default(),
+            used_area: HashMap::new(),
             paused: false,
+            results: None,
+            formulas_run: None,
+            is_rule: false,
+            lineage: unique(),
+            #[cfg(test)]
+            is_copy: false,
+            #[cfg(test)]
+            checked: HashMap::new(),
         }
     }
 }
@@ -500,6 +551,23 @@ impl Evaluation {
 }
 
 impl<'a> Model<'a> {
+    /// Brings the result of every formula up to date.
+    ///
+    /// pureoffice: after an edit only what depends on it is evaluated, where
+    /// that is sure to give the same. See `incremental.rs`.
+    pub fn evaluate(&mut self) {
+        if let Err(dependencies) = self.evaluate_changes() {
+            self.evaluate_everything(dependencies);
+        }
+        #[cfg(test)]
+        self.check_against_a_full_evaluation();
+    }
+
+    /// pureoffice: evaluates every formula in the workbook, whatever changed.
+    pub fn evaluate_all(&mut self) {
+        self.evaluate_everything(None);
+    }
+
     /// Evaluates every formula in the workbook.
     ///
     /// Runs passes until one completes without a restart. `RestartLog` learns
@@ -507,7 +575,11 @@ impl<'a> Model<'a> {
     /// circular; see there for why the loop ends. A marked anchor stores
     /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
     /// is marked, so there is nothing of it to read or to contradict.
-    pub fn evaluate(&mut self) {
+    fn evaluate_everything(&mut self, dependencies: Option<Box<Dependencies>>) {
+        for worksheet in &mut self.workbook.worksheets {
+            // Results are no changes.
+            worksheet.sheet_data.follow_changes(None);
+        }
         self.sync_anchor_order();
         // Every pass starts from the same sheet: what an abandoned pass wrote
         // is undone. This is what makes a pass a function of the anchor order.
@@ -534,6 +606,8 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&spills_before);
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
+        self.evaluation.formulas_run = None;
+        self.remember_results(dependencies);
         self.evaluate_conditional_formatting();
     }
 
@@ -556,6 +630,9 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        for worksheet in &mut self.workbook.worksheets {
+            worksheet.sheet_data.follow_changes(None);
+        }
         let old = std::mem::take(&mut self.evaluation);
         self.evaluation = Evaluation {
             cells,
@@ -563,6 +640,7 @@ impl<'a> Model<'a> {
             max_depth: old.max_depth,
             max_stack: old.max_stack,
             paused: old.paused,
+            lineage: old.lineage,
             ..Evaluation::default()
         };
         pending
@@ -777,20 +855,11 @@ impl<'a> Model<'a> {
     /// One pass over the workbook: anchors first, then every formula. Returns
     /// the reason the pass had to be abandoned, if any.
     fn run_pass(&mut self, circular_anchors: &[CellKey]) -> Option<Restart> {
-        let state = &mut self.evaluation;
-        state.cells.clear();
-        state.stack.clear();
-        state.seen.clear();
-        state.seen_ranges.clear();
-        state.restart = None;
-        state.depth = 0;
-        state.unwinding = false;
-        state.circular = circular_anchors.iter().copied().collect();
-        state.in_pass = true;
+        self.evaluation.cells.clear();
+        self.evaluation.used_area.clear();
         // dynamic links (HYPERLINK) are rebuilt on every evaluation
         self.links.clear();
-        self.clear_variable_stack();
-        self.clear_lambdas();
+        self.start_pass(&circular_anchors.iter().copied().collect());
 
         let anchors = self.evaluation.anchor_order.clone();
         let formulas = self.formula_positions();
@@ -803,15 +872,55 @@ impl<'a> Model<'a> {
                 break;
             }
         }
-        self.evaluation.in_pass = false;
-        self.evaluation.root = None;
+        self.end_pass();
         restart
+    }
+
+    /// pureoffice: what holds for one pass only is forgotten. Which formulas are
+    /// evaluated, and the used areas, are up to the caller.
+    pub(crate) fn start_pass(&mut self, circular_anchors: &HashSet<CellKey, KeyBuild>) {
+        let state = &mut self.evaluation;
+        state.stack.clear();
+        state.seen.clear();
+        state.seen_ranges.clear();
+        state.lookups.clear();
+        state.lookups.hits = 0;
+        state.totals.clear();
+        state.totals.hits = 0;
+        state.restart = None;
+        state.depth = 0;
+        state.unwinding = false;
+        state.made_cells = false;
+        state.circular = circular_anchors.clone();
+        state.root = None;
+        state.in_pass = true;
+        self.clear_variable_stack();
+        self.clear_lambdas();
+    }
+
+    pub(crate) fn end_pass(&mut self) {
+        self.evaluation.in_pass = false;
+        self.evaluation.partial = false;
+        self.evaluation.root = None;
+        self.evaluation.lookups.clear();
+        self.evaluation.totals.clear();
     }
 
     /// The value of a cell, evaluating it first if it is a formula that has
     /// not been evaluated in this pass. Reads are performed on behalf of the
     /// cell on top of the stack.
     pub(crate) fn evaluate_cell(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
+        #[cfg(test)]
+        {
+            let CellReferenceIndex { sheet, row, column } = cell_reference;
+            self.check_read(sheet, (row, row), (column, column));
+        }
+        self.read_cell(cell_reference)
+    }
+
+    /// `evaluate_cell` for a cell that the formula names, or for the anchor of
+    /// an array that wrote to one.
+    fn read_cell(&mut self, cell_reference: CellReferenceIndex) -> CalcResult {
         if self.evaluation.restart.is_some() || self.evaluation.unwinding {
             // The pass is being abandoned, or the recursion is unwinding;
             // nothing computed now is kept. This comes before anything is put
@@ -878,9 +987,9 @@ impl<'a> Model<'a> {
             // A CSE area is fixed: its anchor is evaluated first and the cell
             // holds what it wrote. If the anchor is running, this read closes a
             // cycle, which `evaluate_cell` reports.
-            (ArrayKind::Cse, Some(CellState::Evaluating)) => self.evaluate_cell(anchor_reference),
+            (ArrayKind::Cse, Some(CellState::Evaluating)) => self.read_cell(anchor_reference),
             (ArrayKind::Cse, None) => {
-                self.evaluate_cell(anchor_reference);
+                self.read_cell(anchor_reference);
                 self.stored_value(cell_reference)
             }
             // The anchor is running and this read is on its behalf: the area
@@ -904,7 +1013,7 @@ impl<'a> Model<'a> {
                     });
                     CalcResult::EmptyCell
                 } else {
-                    self.evaluate_cell(anchor_reference);
+                    self.read_cell(anchor_reference);
                     self.stored_value(cell_reference)
                 }
             }
@@ -1080,6 +1189,28 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// pureoffice: whether what a formula reads at a position now is what every
+    /// formula reads there until the end of the pass.
+    pub(crate) fn is_settled(&self, position: CellReferenceIndex) -> bool {
+        let formula = match self.fetch_cell(position).as_deref() {
+            Some(Cell::SpillCell { a, .. }) => {
+                let anchor = CellReferenceIndex {
+                    sheet: position.sheet,
+                    row: a.0,
+                    column: a.1,
+                };
+                match self.fetch_cell(anchor).as_deref() {
+                    Some(Cell::ArrayFormula { .. }) => anchor,
+                    // An orphan, which reads as empty.
+                    _ => return true,
+                }
+            }
+            Some(cell) if FormulaCell::of(cell).is_some() => position,
+            _ => return true,
+        };
+        self.evaluation.cells.get(&key(formula)) == Some(&CellState::Evaluated)
+    }
+
     /// The value currently stored at a position, empty if there is no cell.
     fn stored_value(&self, cell_reference: CellReferenceIndex) -> CalcResult {
         match self.fetch_cell(cell_reference) {
@@ -1136,6 +1267,33 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// pureoffice: an array of a fixed area makes one of its cells, which was
+    /// not there and may have been read as empty.
+    pub(crate) fn note_made_cell(&mut self, sheet: u32) {
+        let state = &mut self.evaluation;
+        state.made_cells = true;
+        state.lookups.clear();
+        state.totals.clear();
+        state.used_area.remove(&sheet);
+    }
+
+    /// pureoffice: the last used row and column of a sheet.
+    pub(crate) fn used_area(&mut self, sheet: u32) -> Result<(i32, i32), String> {
+        if let Some(used) = self.evaluation.used_area.get(&sheet) {
+            return Ok(*used);
+        }
+        let dimension = self
+            .workbook
+            .worksheet(sheet)
+            .map_err(|_| format!("Invalid worksheet index: '{sheet}'"))?
+            .dimension();
+        let used = (dimension.max_row, dimension.max_column);
+        if self.evaluation.in_pass {
+            self.evaluation.used_area.insert(sheet, used);
+        }
+        Ok(used)
+    }
+
     /// Clips a whole-column or whole-row range to the sheet's used area, so
     /// that a function walking it visits only the cells that can hold
     /// something. Returns the bottom-right corner to walk to. The cells the
@@ -1155,22 +1313,31 @@ impl<'a> Model<'a> {
         if !whole_rows && !whole_columns {
             return Ok((row2, column2));
         }
-        let dimension = self
-            .workbook
-            .worksheet(sheet)
-            .map_err(|_| format!("Invalid worksheet index: '{sheet}'"))?
-            .dimension();
-        let last_row = if whole_rows { dimension.max_row } else { row2 };
-        let last_column = if whole_columns {
-            dimension.max_column
-        } else {
-            column2
-        };
+        let (max_row, max_column) = self.used_area(sheet)?;
+        let last_row = if whole_rows { max_row } else { row2 };
+        let last_column = if whole_columns { max_column } else { column2 };
         // The remainder: the rows below the used area over the whole width,
         // and the columns beyond it within the rows that are walked.
         self.record_seen_empty_range(sheet, last_row + 1, column1, row2, column2);
         self.record_seen_empty_range(sheet, row1, last_column + 1, last_row, column2);
         Ok((last_row, last_column))
+    }
+
+    /// pureoffice: the last cell to walk to in a range, for the functions that
+    /// skip empty cells. See `clip_to_used_area`.
+    pub(crate) fn last_used_cell(
+        &mut self,
+        left: &CellReferenceIndex,
+        right: &CellReferenceIndex,
+        cell: CellReferenceIndex,
+    ) -> Result<CellReferenceIndex, CalcResult> {
+        self.clip_to_used_area(left.sheet, left.row, left.column, right.row, right.column)
+            .map(|(row, column)| CellReferenceIndex {
+                sheet: left.sheet,
+                row,
+                column,
+            })
+            .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))
     }
 
     /// Checks, on behalf of the dynamic anchor about to commit, whether writing

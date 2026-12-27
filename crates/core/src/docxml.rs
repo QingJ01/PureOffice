@@ -202,7 +202,7 @@ pub fn parse(xml: &str) -> Result<Document> {
     fn validate_row_context(blocks: &[Block], top: bool) -> Result<()> {
         for block in blocks {
             if let BlockKind::Table(table) = &block.kind {
-                if table.has_row_revisions() && !top { anyhow::bail!("table row revisions require a top-level table"); }
+                if table.has_row_revisions() && !top && table.whole_revision().is_none() { anyhow::bail!("table row revisions require a top-level table"); }
                 for cell in table.rows.iter().flatten() { validate_row_context(&cell.blocks, false)?; }
             }
             validate_row_context(&block.children, false)?;
@@ -345,7 +345,7 @@ fn is_block_tag(name: &str) -> bool {
             | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
             | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "section"
-            | "text-box" | "chart" | "index"
+            | "text-box" | "chart" | "index" | "page-break"
     )
 }
 
@@ -720,7 +720,7 @@ fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
         && let Some(first) = nested.first()
         && matches!(first.kind, BlockKind::Text)
     {
-        text = nested.remove(0).text;
+        text = nested.remove(0).into_data().text;
     }
     let kind = if ordered {
         let seq = li.attr("seq").and_then(|s| s.parse().ok());
@@ -1070,14 +1070,26 @@ mod row_revision_tests {
         }
         for bad in [
             "<p row-change=\"ins\">orphan</p>".into(),
-            wrap(&inserted),
             wrap(&format!("{baseline}{inserted}{}", row(" row-change=\"del\"", "mixed"))),
+            wrap(&format!("{inserted}{}", row(" row-change=\"del\"", "mixed"))),
             wrap(&format!("{baseline}{}", row(" row-change=\"move\"", "bad"))),
             wrap(&format!("{baseline}{}", row(" row-id=\"42\"", "orphan"))),
             format!("<blockquote>{}</blockquote>", wrap(&format!("{baseline}{inserted}"))),
             format!("<table><thead>{inserted}</thead><tbody>{baseline}</tbody></table>"),
             wrap(&format!("{baseline}<tr row-change=\"ins\"><td colspan=\"2\"><p>merged</p></td></tr>")),
         ] { assert!(parse(&bad).is_err(), "{bad}"); }
+        // A table new as a whole can be of any shape, and anywhere.
+        for whole in [
+            wrap(&inserted),
+            format!("<blockquote>{}</blockquote>", wrap(&format!("{inserted}{distinct}"))),
+            format!("<table><thead>{inserted}</thead><tbody>{distinct}</tbody></table>"),
+            wrap(&format!("<tr><td>{}</td></tr>", wrap(&inserted))),
+            "<table><tbody><tr row-change=\"ins\" row-id=\"3\"><td colspan=\"2\"><p>merged</p></td></tr><tr row-change=\"ins\" row-id=\"3\"><td><p>a</p></td><td><p>b</p></td></tr></tbody></table>".into(),
+        ] {
+            let once = serialize(&parse(&whole).unwrap_or_else(|e| panic!("{e} {whole}")));
+            assert_eq!(once.matches("row-change=\"ins\"").count(), whole.matches("row-change=\"ins\"").count(), "{once}");
+            assert_eq!(serialize(&parse(&once).unwrap()), once);
+        }
         let ordinary = parse("<table><tr><td rowspan=\"2\"><p>implicit row</p></td></tr></table>").unwrap();
         let BlockKind::Table(table) = &ordinary.blocks[0].kind else { panic!() };
         assert_eq!(table.rows[0][0].blocks[0].text.text, "implicit row");
@@ -1651,8 +1663,8 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             indent(s, depth);
             s.push_str("</callout>\n");
         }
-        BlockKind::Divider => s.push_str("<hr/>\n"),
-        BlockKind::PageBreak => s.push_str("<page-break/>\n"),
+        BlockKind::Divider => s.push_str(&format!("<hr{}/>\n", block_revision_attrs(b))),
+        BlockKind::PageBreak => s.push_str(&format!("<page-break{}/>\n", block_revision_attrs(b))),
         BlockKind::SubPageList => s.push_str("<sub-page-list/>\n"),
         BlockKind::Countdown(c) => {
             s.push_str(&format!(
@@ -1701,6 +1713,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 Align::Right => " align=\"right\"",
                 Align::Justify => " align=\"justify\"",
             });
+            s.push_str(&block_revision_attrs(b));
             s.push_str("/>\n");
         }
         BlockKind::Table(t) => write_table(t, b.ext.as_deref(), s, depth),

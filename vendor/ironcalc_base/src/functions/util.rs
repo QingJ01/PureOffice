@@ -359,6 +359,51 @@ fn result_is_equal_to_empty(calc_result: &CalcResult) -> bool {
     }
 }
 
+/// pureoffice: what a criterion wants a value to be equal to.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum EqualTo {
+    /// The number, or text that reads as it.
+    Number(f64),
+    /// In lower case.
+    Text(String),
+    Boolean(bool),
+    /// As it is written in English.
+    Error(String),
+    /// The number zero, see `result_is_equal_to_empty`.
+    Empty,
+}
+
+/// pureoffice: the value `build_criteria` compares with, when that is all it
+/// does. `None` for the other comparisons and for wildcards.
+pub(crate) fn equality_criterion(value: &CalcResult, locale: &Locale) -> Option<EqualTo> {
+    let text = match value {
+        CalcResult::String(text) => text,
+        CalcResult::Number(target) => return Some(EqualTo::Number(*target)),
+        CalcResult::Boolean(target) => return Some(EqualTo::Boolean(*target)),
+        CalcResult::Error { error, .. } => return Some(EqualTo::Error(error.to_string())),
+        CalcResult::EmptyCell | CalcResult::EmptyArg => return Some(EqualTo::Empty),
+        CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => return None,
+    };
+    if text.starts_with(['<', '>']) {
+        return None;
+    }
+    let target = text.strip_prefix('=').unwrap_or(text);
+    let lower_case = target.to_lowercase();
+    Some(if let Some(number) = parse_finite_number(target) {
+        EqualTo::Number(number)
+    } else if let Ok(boolean) = lower_case.parse::<bool>() {
+        EqualTo::Boolean(boolean)
+    } else if is_english_error_string(target) {
+        EqualTo::Error(target.to_string())
+    } else if target.contains(['*', '?']) {
+        return None;
+    } else if let Some(date) = parse_date_criterion(target, locale) {
+        EqualTo::Number(date)
+    } else {
+        EqualTo::Text(lower_case)
+    })
+}
+
 /// This returns a function (closure) of signature fn(&CalcResult) -> bool
 /// It is Boxed because it returns different closures, so the size cannot be known at compile time
 /// The lifetime (a) of value has to be longer or equal to the lifetime of the returned closure

@@ -40,7 +40,7 @@
 use super::{
     bessel_j0_y0::{j0, y0},
     bessel_j1_y1::{j1, y1},
-    bessel_util::{split_words, FRAC_2_SQRT_PI},
+    bessel_util::{beyond_max_order, split_words, FRAC_2_SQRT_PI, MAX_ORDER},
 };
 
 // Special cases are:
@@ -106,6 +106,8 @@ pub(crate) fn jn(n: i32, x: f64) -> f64 {
                 }
             };
             FRAC_2_SQRT_PI * temp / x.sqrt()
+        } else if n > MAX_ORDER {
+            f64::NAN
         } else {
             let mut a = j0(x);
             let mut b = j1(x);
@@ -127,13 +129,19 @@ pub(crate) fn jn(n: i32, x: f64) -> f64 {
             } else {
                 let temp = x * 0.5;
                 let mut b = temp;
-                let mut a = 1;
+                // pureoffice: 13! is too large for an i32
+                let mut a = 1.0;
                 for i in 2..=n {
-                    a *= i; /* a = n! */
+                    a *= i as f64; /* a = n! */
                     b *= temp; /* b = (x/2)^n */
                 }
-                b / (a as f64)
+                b / a
             }
+        } else if n > MAX_ORDER {
+            // Siegel: J(n, n / cosh(t)) <= exp(n (tanh(t) - t))
+            let order = n as f64;
+            let root = ((order - x) * (order + x)).sqrt();
+            beyond_max_order(root - order * ((order + root) / x).ln())
         } else {
             /* use backward recurrence */
             /* 			x      x^2      x^2
@@ -307,6 +315,9 @@ pub(crate) fn yn(n: i32, x: f64) -> f64 {
             }
         };
         FRAC_2_SQRT_PI * temp / x.sqrt()
+    } else if n > MAX_ORDER {
+        // Far below x = n it is infinite anyway
+        f64::NAN
     } else {
         let mut a = y0(x);
         let mut b = y1(x);

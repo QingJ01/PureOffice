@@ -14,6 +14,121 @@
 
 `src/model.rs` 增加公开的 `Model::evaluate_formula_at`，`src/user_model/common.rs` 增加同名转发：把为锚点单元格书写的英文公式放到另一个单元格的上下文里求值，相对引用随单元格偏移，ROW()/COLUMN() 返回该单元格，不写入任何单元格（复用条件格式已有的 `parse_internal_formula` 与 `evaluate_node_in_context`）。单格区域取其值，多格区域为 #VALUE!，数组取左上角，错误以文本返回。数据验证用它在被验证单元格的上下文里计算自定义公式、界限和文本长度。测试：`src/test/test_evaluate_formula_at.rs`，以及 `crates/sheet/src/data_validation.rs` 的验证测试。
 
+## IronCalc 精确查找用索引
+
+新文件 `src/functions/exact_lookup.rs`：VLOOKUP、HLOOKUP 的精确模式、`MATCH(…,0)`、XLOOKUP 和 XMATCH 的精确模式在同一轮求值里第二次查同一个区域时，给这一行或一列建一份索引（数字排序、文字哈希），之后的公式只查索引。上游每个公式都重新读一遍整列再逐个比较，2000 行查 2000 行要比 400 万次。
+
+- 三类函数判断「相等」的规则不同（数字是否取 15 位、空单元格算不算 0、文字按大写还是小写比较），由 `Equality` 区分，结果与逐个比较完全一致。带 `*`、`?`、`~` 的文字和近似匹配仍逐个比较。
+- 索引只在一轮求值内有效（`src/evaluation.rs` 的 `run_pass` 前后清空）。区域里有公式还在计算时不建（`is_settled`），循环引用照旧由每个公式各自发现。求值之外（条件格式、手动计算时只算新公式）不用索引。
+- 只查一次的区域、不足 32 格的区域不建，没有锚定的相对区域因此不会多花时间。
+- `Model::clip_to_used_area` 在一轮求值里记住每张表的已用范围，数组公式写入单元格时作废。上游每个引用整列的公式都要遍历整张表求一次。
+
+测试：`src/functions/exact_lookup.rs` 里索引与逐个比较的随机对比，`src/test/test_exact_lookup.rs` 里含循环引用和溢出数组的随机工作表对比（`IRONCALC_LOOKUP_SEEDS` 可以加大次数）。
+
+## IronCalc 累计求和与条件统计用索引
+
+新文件 `src/functions/running_totals.rs`：同一轮求值里，从同一格开始、一行行变长的区域（`SUM(A$1:A5)`、`SUM(A$1:A6)`……）共用一份逐行累计；`COUNTIF`、`SUMIF`、`AVERAGEIF` 和各个 `…IFS` 的第一个条件是「等于某个值」时，条件区域按值建索引，只看匹配的格。上游每个公式都从头读一遍区域，8000 行的累计 SUM 加 COUNTIF 要读 9600 万次。
+
+- 用累计的函数：SUM、AVERAGE、COUNT、COUNTA、MIN、MAX，以及 `…IF(S)` 的求和区域。累计按从左到右、从上到下逐格相加，与原来的顺序相同，因此结果逐位相同；SUM 和 AVERAGE 只在自己还没有加过任何数时才用（累加器是 +0.0），否则顺序会变。区域里第一个错误的位置也记下，只影响读到它的公式。
+- 「等于」的规则（数字、像数字的文字、布尔、错误、空单元格、大小写）在 `src/functions/util.rs` 的 `equality_criterion`，与 `build_criteria` 放在一起；带通配符、比较符号的条件，以及不带索引的第二个条件，仍逐格判断。
+- 与精确查找的索引一样：第一次只留记号，第二次才建；不足 32 行的区域不建；只读已经算完的格（`is_settled`），循环引用仍由每个公式自己发现；只在一轮求值内有效，数组写入新格时作废。
+- `src/functions/statistical/if_ifs.rs` 的 COUNTIFS 和 `…IFS` 合并成一条路（`Model::totals_if`）。整行整列的区域里，已用范围以外的格一次计入；上游用 i32 相乘，整张表的区域会溢出。
+- 整列、整行的 AVERAGE、COUNT、COUNTA、MIN、MAX 和查找函数的精确模式也只走到已用范围（`Model::last_used_cell`、`exact_lookup.rs` 的 `vector_end`），上游走完一百万行。
+
+测试：`src/test/test_running_totals.rs`，含随机工作表的逐位对比（`IRONCALC_TOTALS_SEEDS` 可以加大次数）。
+
+## IronCalc 分位数函数总能算完
+
+新文件 `src/functions/statistical/quantile.rs`：T.INV、T.INV.2T、CONFIDENCE.T、F.INV(.RT)、CHISQ.INV(.RT)、GAMMA.INV、BETA.INV 和对应的旧名函数（TINV、FINV、CHIINV……）不再直接调用 `statrs` 的 `inverse_cdf`。上游的问题：
+
+- t、F、beta：迭代途中密度小到 e^-709 以下时步长变成无穷大，循环不再结束。自由度从 1 亿起就会这样，应用卡死；1000 万时 `T.INV(0.975,…)` 给出 1.83（应为 1.96）；概率小到 1E-300 时直接 panic。
+- gamma、卡方：结果不会小于 9.3E-10，更小的分位数都是错的；GAMMA.INV 的 alpha 从约 1E17 起、beta 小到 1E-310 时不结束。
+
+现在的做法：
+
+- 普通参数（两侧尾部概率都不小于 1E-6；t、F、beta 的形状参数即自由度的一半在 0.5～500，gamma、卡方的在 0.5～1E5）仍用 `statrs`，结果逐位不变。这个范围内随机抽 4500 万组，密度最小 e^-56，离卡死的条件很远。算完用累积分布核对一次，相对误差超过 1E-6 的改用下面的解法。
+- 其他参数用自己的解法：这几种分布都换算成 beta 分布胜率的对数，密度光滑且对数是凹的，用高斯-勒让德积分算尾部概率，牛顿法求解。积分最多 1000 段，迭代最多 100 步，任何参数都在几毫秒内算完。与 50 位精度的参考值（不完全 beta、gamma 函数的连分式和级数）相比，形状参数在 1E-3～1E10 时相对误差不超过 2E-12；再大时与正态、卡方等极限分布核对。
+- 右尾函数和双尾函数直接用给出的尾部概率，不先算 1-p，`T.INV.2T(1E-300,1000)` 这类以前是 `#NUM!` 的现在有结果。
+
+NORM.INV、LOGNORM.INV、CONFIDENCE.NORM 用闭式公式，BINOM.INV 是有界的二分，都不会卡住，没有改（BINOM.INV 用的累积概率见下一节）。测试：`quantile.rs` 里的参考值、与 `statrs` 逐位对比和极端参数的单调性检查，`src/test/statistical/test_fn_distribution_limits.rs` 里每个函数的极端参数限时测试（每个公式 10 秒）。
+
+## IronCalc 分布函数总能算完
+
+新文件 `src/functions/statistical/tails.rs`：T.DIST(.RT/.2T)、F.DIST(.RT)、CHISQ.DIST(.RT)、GAMMA.DIST、BETA.DIST、POISSON.DIST、BINOM.DIST(.RANGE)、BINOM.INV、NEGBINOM.DIST、HYPGEOM.DIST、T.TEST、F.TEST、CHISQ.TEST 和对应的旧名函数不再直接调用 `statrs` 的 `cdf`、`sf`、`pdf`、`pmf`。上游的问题：
+
+- gamma、泊松：级数的项数随形状参数的平方根增长，没有上限，`GAMMA.DIST(1E20,1E20,1,TRUE)`、`POISSON.DIST(1E18,1E18,TRUE)` 不结束。超几何从 0 逐项累加到 sample_s，10 亿项以上同样卡死。
+- t、F、beta、二项、负二项：连分式固定只算 140 步，形状参数约 10 万以上就没有收敛，`F.DIST(1,1E10,1E10,TRUE)` 给出 −13.9。
+- 密度：先算几个很大的数再相乘除，F.DIST 从自由度几十到一百起就溢出成 `#NUM!` 或 0，GAMMA.DIST、CHISQ.DIST 的形状参数超过 100 时也会；HYPGEOM.DIST 总体 1000 以上可能是 `#NUM!`。
+- 右尾按 1-P 计算，小于 1E-16 的都是 0，`T.DIST.2T(20,30)` 就是这样。
+
+现在的做法：
+
+- 普通参数仍用 `statrs`，结果逐位不变：形状参数在 0.1～10000（二项、超几何是试验次数、总体不超过 10000），右尾不小于 1E-10。密度两种方法都算，相对误差不超过 1E-9 就保留 `statrs` 的结果。例外：CHISQ.TEST 直接算右尾，最后一位可能不同。
+- 其他参数用 `quantile.rs` 的 `Curve` 积分。超几何最多逐项加 2 万项，还没加完就说明曲线足够平滑，改用积分加欧拉-麦克劳林修正。与 40 位精度的参考值相比（形状参数到 1E10），相对误差通常在 1E-13 以下，最大约 1E-9；仍按 1-P 算的右尾在 1E-10 附近约 1E-7，与以前相同。
+- HYPGEOM.DIST 的总体超过 u64 时返回 `#NUM!`，与 BINOM.DIST 一致；以前会截断后给出大于 1 的概率。
+
+测试：`tails.rs` 里与 `statrs` 逐位对比、两种方法衔接处、超几何积分与逐项相加对比、极端参数的概率范围检查；公式级的参考值和限时测试也在 `test_fn_distribution_limits.rs`。
+
+## IronCalc 阶乘、组合数和贝塞尔函数总能算完
+
+上游按参数的大小逐个循环，`FACT(1E15)`、`COMBIN(1E15,5E14)`、`MULTINOMIAL(1E10,1E10)`、`BESSELJ(1,1E9)` 这类公式会卡死。改动都标了 `pureoffice:`：
+
+- FACT、FACTDOUBLE、PERMUT：乘到无穷大就停，最多约 300 步，结果仍是 `#NUM!`。PERMUT、PERMUTATIONA 的参数不再转成 i64，1E19 以上不会都变成同一个数。
+- COMBIN（`mathematical.rs` 的 `choose`）：n 从 1030 起改用 k 和 n-k 中较小的一个，最多 1030 步。以前 `COMBIN(1030,1028)` 中途溢出，给出 `#NUM!`。n 小于 1030 时算法不变。
+- COMBINA：k 从 1030 起按 C(n+k-1, k) 用 `choose` 算，更小的 k 算法不变。
+- MULTINOMIAL：改成 `choose` 连乘，不再把对数阶乘逐项相加。大结果的末几位因此有变化，误差从约 1E-12 降到 1E-14 以下。
+- 贝塞尔函数（`engineering/transcendental/`）：递推的步数等于阶数，阶数上限定为 1000 万（`MAX_ORDER`，约 0.1 秒）。超过时，BESSELJ、BESSELI 用上界判断，结果小于最小的浮点数就给 0，否则返回 `#NUM!`；BESSELY 返回 `#NUM!`；BESSELK 到无穷大就停，没有上限。
+- BESSELK 在 x 大于约 705 时，递推的起点 K0、K1 小于最小的浮点数，任何阶数都得 0，`BESSELK(800,1000)` 就是这样。这时改用大阶数的一致渐近展开（DLMF 10.41.4），约 12 位准确。
+- BESSELJ 在 x 小于 1E-9 时用 i32 算 n!，13 阶起溢出，`BESSELJ(1E-10,20)` 是负数。改成 f64。
+
+测试在 `src/test/test_argument_limits.rs`，限时计算的 `evaluate_in_time`、`assert_values_in_time` 在 `src/test/util.rs`。
+
+## IronCalc 财务函数总能算完，参数不对时不再崩溃
+
+逐期循环的财务函数在期数极大时卡死，例如 `VDB(10000,1,1E12,0,1E11)`。期数不超过 10 万（`LONG_SCHEDULE`）仍逐期算，结果逐位不变；更长的：
+
+- CUMIPMT、CUMPRINC（`compute_paid`）：用等比数列的求和公式。期数不再转成 i32，2^31 以上不会被截断。
+- VDB（`vdb_depr_after`）：余额按 (1-r)^n 算，用二分法找到改用直线法的那一期。
+- AMORLINC、AMORDEGRC：最后几期之前的一次算完，最后几期仍逐期算。
+- DB：不设期数界限，余额不再变化就停。折旧率保留三位小数，不是 0 就至少是 0.001，最多约一百万步。
+
+以下参数以前会让引擎 panic：
+
+- XNPV 漏写日期（`XNPV(0.1,1)`）：参数个数必须是 3，否则 `#ERROR!`。
+- FIXED、DOLLAR 的小数位数超过 65535：超过 127 位返回 `#VALUE!`，与 Excel 一致。数字超过 u64 时以前给出 18446744073709551615，`FIXED(1E20)`、`FIXED(0.5,20)` 都是这样，现在按 15 位有效数字补 0，与 TEXT 相同。
+- BASE 的最小长度没有上限，会耗尽内存：超过 255 返回 `#NUM!`，与 Excel 一致。
+- CHOOSECOLS、CHOOSEROWS 的序号为 i64 最小值；TEXT 的第一个参数是 LAMBDA。都返回 `#VALUE!`。
+
+测试也在 `src/test/test_argument_limits.rs`。
+
+## IronCalc 只算受影响的公式
+
+`Model::evaluate()` 在改动单元格之后只计算受影响的公式，结果与全部重算相同；`Model::evaluate_all()`（`src/user_model/common.rs` 有同名转发）总是全部重算，F9 用它。
+
+- `src/sheet_data/changes.rs`：`SheetData` 记下上次求值之后写过哪些格、原来是什么。所有写入都经过 `chunks.rs` 的几个方法，所以不会漏。列表不存盘（`#[bitcode(skip)]`），一张表超过 20 万处改动就放弃。
+- `src/dependencies.rs`：依赖从公式文字里的引用得出，不在求值时记录：`IF` 只读一个分支，下次可能读另一个。同一列里相对写法相同的公式是一组，一组只记几条矩形，向下填充的十万个公式与一个公式占用一样多。按位置分块查找谁读了某一格，再传递下去。第一次改动时才建，不影响打开文件；之后随改动更新。
+- `src/incremental.rs`：把受影响的公式标为未计算，再算一轮；其余公式给出已有的结果。条件格式仍全部重算。
+- 每次都算的函数：NOW、TODAY、RAND、RANDBETWEEN、RANDARRAY、OFFSET、INDIRECT、CELL、INFO、SHEET、SHEETS、SUBTOTAL（它看哪些行隐藏了），以及 `A1#`、端点由函数算出的区域、条件区域比求和区域小的 `…IF(S)`。
+- 退回全部重算的情形：第一次求值和 `evaluate_pending` 之后；增删、移动、重命名、复制工作表，插入、删除、移动行列，定义名称、表格、语言、区域设置、时区变化；改动或受影响的公式涉及多于一格的数组，或有数组因为没有空间显示 `#SPILL!`；存在循环引用；固定区域的数组公式在上一轮里补建了缺少的格（`Evaluation::made_cells`，之前的公式可能把它当成空格读过）；`watch_computed_ranges` 打开时；受影响的公式超过一半（且超过 1000 个）。
+- `src/evaluation.rs` 的 `run_pass` 拆成 `start_pass` 和 `end_pass` 供两边使用；`src/model.rs` 的 `set_cells_with_result` 在结果逐位相同时不写入。
+- 条件格式和数据验证的公式里的 `HYPERLINK` 不再给单元格加链接（`Evaluation::is_rule`）：没有公式会再把它去掉。
+
+测试：`src/test/test_incremental.rs`，随机编辑（输入、公式、清除、填充、剪切粘贴、撤销、结构操作、多张表、循环引用、溢出数组、固定区域数组、手动计算、条件格式）之后与全部重算逐格比较（`IRONCALC_INCREMENTAL_SEEDS` 可以加大次数）。另外在引擎自己的测试里，每次部分求值都自动与全部重算比较，每次读取都检查是否在依赖里（`check_read`），只求值一次的测试则在副本里改几个数再比较，所以全部引擎测试也都在检查它。`test_unwind_replay.rs` 有一处改用 `evaluate_all()`：它数的是完整求值重来的次数。
+
+## IronCalc 共享未变部分的快照
+
+新文件 `src/snapshot.rs`，公开 `Snapshot` 和 `UserModel::restore`：把工作簿分成部分保存，每 1024 行单元格、每 1024 条文字和公式、其他每个字段各一份；与上一份快照相同的部分直接共用。内容与 `to_bytes()` 相同，只是表格和链接按键排序，因此两份快照相等当且仅当工作簿相等。`to_bytes()` 的格式不变。
+
+- `src/sheet_data/stamp.rs`：每块行有一个印记，写入时清掉，下次保存时换新的；印记相同则内容相同，不必再编码。没有印记的重新编码，再与上一份逐字节比较。
+- `shared_strings` 只会往后添加，`Evaluation::lineage` 标明是哪一个模型的列表，同一个模型里已保存过的整块不再编码。
+- `UserModel::restore` 在只有单元格和文字不同时只换回不同的块，公式、依赖和其余单元格留在原处，下一次编辑仍只算受影响的公式；其他情形重建整个模型。先读完所有数据再写入，失败时什么都不变。
+
+`crates/sheet/src/history.rs` 用它保存撤销历史。测试：`src/test/test_snapshot.rs`（`IRONCALC_SNAPSHOT_SEEDS` 可以加大次数）和 `crates/sheet/src/history_tests.rs`（`PUREOFFICE_HISTORY_SEEDS`）。
+
+## IronCalc 工作表内容的版本号
+
+`src/worksheet.rs` 增加公开的 `Worksheet::content_version()`：单元格（输入的内容、计算结果、样式）或隐藏的行列有变化时，返回的数也变（64 位散列，巧合相同的可能可以忽略）；数相同时，由它们算出的东西仍然有效。它把每块行的印记（`src/sheet_data/chunks.rs` 的 `hash_stamps`）和隐藏的行号、列号合成一个数，不读单元格，可以每帧调用。撤销之后可能回到编辑前的数。别的工作表改名只改变公式的文字而不改变结果，不算变化；行高、列宽、选区也不算。测试：`src/test/test_content_version.rs`，含随机编辑、撤销之后「数相同则内容相同」的检查。
+
 ## IronCalc 单表重算
 
 `src/model.rs` 增加公开的 `Model::evaluate_sheet(sheet)`，`src/user_model/common.rs` 增加同名转发：先整体求值，再把其他工作表的 `sheet_data` 换回求值前的副本，只有指定工作表显示新结果。表格「手动计算」模式下的「计算工作表」（Shift+F9）用它。与 Excel 的差别：被计算的工作表引用其他表时用的是这些表的新结果，而不是它们屏幕上未更新的旧值。测试：`src/test/test_evaluate_sheet.rs`，以及 `crates/sheet/src/calcmode.rs` 的手动计算测试。
@@ -68,6 +183,22 @@
 ## IronCalc 函数目录
 
 `src/lib.rs` 增加公开的 `function_names(language_id)`：按 IronCalc 函数目录顺序返回所有内建函数在该语言下的名称（复用私有 `Function::into_iter` 与 `to_localized_name`），供表格「插入函数」对话框搜索。只读，不改变解析或求值。测试 `test::test_function_names` 校验名称唯一且包含常用函数。
+
+## ironcalc 0.9.1 xlsx 读写
+
+来源：crates.io `ironcalc 0.9.1`（读写 xlsx 的包，引擎是上面的 `ironcalc_base`），原始归档 SHA-256：`aabf0987c9f8e941476a7bfd2564496ca9f97bbf25a7165f7d499895b35fff0c`。包声明 `MIT OR Apache-2.0`，两份许可证均随源码保留；完整源码、示例和测试（含约 4.4 MB 的 xlsx 测试文件）复制到 `vendor/ironcalc`，仅排除 Cargo registry 缓存元文件 `.cargo-ok`。根 `Cargo.toml` 的 `[patch.crates-io]` 指向该目录，包版本仍为 0.9.1。改动处用 `pureoffice:` 注明，都是为了打开和保存大表格更快，读出的工作簿和写出的部件与上游逐字节相同（保存时间除外）。
+
+| 文件 | 改动 | 用途 |
+|---|---|---|
+| `src/import/formula_key.rs`（新） | 把公式里的引用换成相对单元格的位置，得到一个键 | 往下填充的一列公式键相同，只解析第一个。拿不准的写法（整行整列、结构化引用、数组、像引用的名称、引号外的非 ASCII 字符等）没有键，照旧解析 |
+| `src/import/sheet_data.rs` | 普通公式先查键；`context` 字符串只在要解析时才拼；记下文字进过共享字符串表的单元格 | 同上，以及下一行 |
+| `src/import/side_by_side.rs`（新）、`src/import/worksheets.rs`、`src/import/shared_strings.rs` | 几张工作表的单元格同时在多个线程上读，每张表先记自己新增的字符串，再按工作表顺序并入共享字符串表；其余步骤仍逐表进行。线程栈为 16 MB（公式按递归解析） | 字符串和公式的编号、以及报哪个错误，都与逐表读取相同 |
+| `src/import/mod.rs` | 公开 `load_from_xlsx_parts`：调用方给出已经解压的工作表 | 不再解压第二遍；带模拟运算表的工作簿不用先重新打包 |
+| `src/export/mod.rs`、`src/export/worksheets.rs` | 公开 `save_xlsx_to_parts` 和 `Part`：返回各部件，不打包，工作表的行单独放；`save_xlsx_to_writer` 改为写这些部件，条目和顺序不变。行数多时分段在多个线程上写 | 保存时不必先压缩再解压，合并原文件内容时不必反复扫描单元格 |
+| `Cargo.toml` | 末尾加 `[patch.crates-io.ironcalc_base]`，指向 `../ironcalc_base` | 单独运行这个包的测试时用本仓库的引擎 |
+| `Cargo.lock` | 换成按根 `Cargo.lock` 的版本生成的 | 单独测试时不需要另外下载依赖 |
+
+测试：`formula_key.rs`（随机公式：键相同则解析结果相同）、`side_by_side.rs`（`tests/` 里的全部 xlsx、内联字符串和有错误的工作表：同时读与逐表读相同）、`export/worksheets.rs` 和 `export/test/test_export.rs`。`scripts/check.py` 运行 `--lib` 部分。集成测试 `generated_tests` 有 9 项在未改动的 0.9.1 上配合本仓库的引擎就不通过（`NOW_TODAY`、`WEEKDAY_WEEKNUM_ISOWEEKNUM`、`WORKDAY_WORKDAY_INTL` 和 6 个模板，与 1900 日期补丁和当天日期有关），改动后仍是这 9 项，所以没有放进检查脚本。
 
 ## XLS 日期格式与 WEEKNUM 子集
 
@@ -125,6 +256,11 @@ diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 | 24 | `window/prompts.rs` | 短版和可滚动的回退提示共用阻挡鼠标命中背景的全窗遮罩 | 点击提示按钮或遮罩不再误操作表格等背景内容 |
 | 25 | `window.rs`、`elements/div.rs` | 提示请求记下所属元素本帧的 hitbox（`set_tooltip_source`）；`prepaint_tooltip` 先对本帧全部 hitbox 做一次命中测试，所属 hitbox 不再处于悬停（被之后绘制的遮挡层盖住）时，可见性检查按未悬停处理并清掉提示。上游原来只比较鼠标位置和元素的旧边界（源码里的 TODO） | 打开打印预览、全屏放映或模态对话框时，正在显示的功能区提示立即消失，不再留在覆盖层上面 |
 | 26 | `platform/test/window.rs` | 测试窗口的 `start_window_move` 改为空操作（原来 `unimplemented!()`） | GPUI 测试可以点击标题栏拖动区域（模态对话框打开时盖在标题栏上的遮挡层） |
+| 27 | `view.rs`、`window.rs` | `AnyView::cached_for(样式, 状态数)`：同 `cached`，另带一个调用方给的数，数变了就重画，不靠 `notify`。重用上一帧的画面时一并重放窗口控制区（拖动标题栏用的 `window_control_hitboxes`）；测试里 `debug_bounds` 在重用的那帧也查得到 | 标题栏、Ribbon、状态栏内容没变时重用上一帧（`src/office/strip.rs`）；它们显示的东西来自窗口和文档，不会通知这几个 view |
+| 28 | `text_system.rs`、`text_system/line.rs`、`text_system/line_layout.rs` | `WrappedLine::rewrap(宽度)`：不重新 shape，只按新宽度重算换行；`WrappedLine::decoration_runs` 的行内容量从 32 段改为 1 段（每行少约 3 KB） | 多行输入框（Markdown 源码等）逐行保存排版结果（`src/editor/field.rs`）：几万行时内存和移动的开销可以接受，改窗口宽度不用重新 shape |
+| 29 | `text_system.rs`、`platform/mac/text_system.rs`、`platform/mac.rs`、`platform.rs` | `WindowTextSystem::layout_line`（`shape_line`）按每一段自己的字体判断能不能和前一段合并；原来比的是前一段自己，颜色和下划线相同的段一律并进第一段的字体。新增 `mac_text_system()`：带本机字体的文字系统，供测试用（测试窗口里没有字体） | 一行里只有几个字加粗、倾斜或换了字体时照样显示（文字组件的正文、单元格、页眉页脚都用 `shape_line`） |
+| 30 | `platform/mac/open_type.rs` | 粗体字的后备字体也取粗体（系统字体除外，CoreText 自己会选） | Arial、Times New Roman 等西文字体里加粗的中文照样是粗体 |
+| 31 | `text_system/line.rs` | `ShapedLine::scaled(倍数)`：整行按比例放大缩小，不重新 shape | 系统字体的小字号字距更宽，文字组件按显示字号重新 shape 时，缩小显示的西文行会超出右边距 |
 
 
 ## taffy 0.9.0

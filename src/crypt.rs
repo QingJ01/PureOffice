@@ -115,9 +115,12 @@ impl ProtectionState {
         Ok(())
     }
 
-    pub fn saved(&mut self, path: &Path, kind: pureoffice_opc::FileKind) -> Result<(), String> {
-        let output_encrypted=self.output_password(kind).is_some();
-        let identity = File::open(path).and_then(|file| Self::identity(path, &file)).map_err(|e| {
+    /// The file at `path`, just written.
+    pub fn identify(path: &Path) -> io::Result<FileIdentity> { File::open(path).and_then(|file| Self::identity(path, &file)) }
+
+    /// A copy was written, with the password it had when it was taken.
+    pub fn saved(&mut self, identity: io::Result<FileIdentity>, output_encrypted: bool) -> Result<(), String> {
+        let identity = identity.map_err(|e| {
             self.ambiguous_save = true;
             crate::localized_format!("文件已写入，但无法确认其身份：{}", "The file was written, but its identity could not be verified: {}", e)
         })?;
@@ -582,12 +585,12 @@ mod tests {
         state.set_password(None);
         assert!(state.sensitive());
         std::fs::write(&copy,b"plaintext copy").unwrap();
-        state.authorize_save(&copy,pureoffice_opc::FileKind::Docx).unwrap(); state.saved(&copy,pureoffice_opc::FileKind::Docx).unwrap();
+        state.authorize_save(&copy,pureoffice_opc::FileKind::Docx).unwrap(); state.saved(ProtectionState::identify(&copy),false).unwrap();
         assert!(!state.sensitive());
         assert!(state.authorize_save(&source,pureoffice_opc::FileKind::Docx).is_err());
         state.set_password(Some("synthetic-test-password".into()));
         std::fs::write(&encrypted,b"encrypted copy").unwrap();
-        state.saved(&encrypted,pureoffice_opc::FileKind::Docx).unwrap();
+        state.saved(ProtectionState::identify(&encrypted),true).unwrap();
         assert!(state.sensitive());
         state.set_password(None);
         assert!(state.authorize_save(&source,pureoffice_opc::FileKind::Docx).is_err());

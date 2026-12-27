@@ -39,12 +39,19 @@ fn next_comment(core:&Core,forward:bool) -> Option<String> {
     Some(order[next].0.clone())
 }
 
+/// The pages a block can be on.
+pub(super) fn pages_with(core:&Core,pages:&super::layout::Pages,id:BlockId) -> std::ops::Range<usize> {
+    core.top_of(id).map_or(0..pages.len(),|top|pages.with_top(top,core.doc.blocks[top].id))
+}
+
 pub(super) fn anchor_location(core:&Core,pages:&super::layout::Pages,pos:Pos) -> Option<(usize,f32)> {
-    let mut target=pos.block;let mut row_y=0.;
+    // How far down in the table the row is, and the line itself, which can be on a later page than its row.
+    let mut target=pos.block;let (mut row_y,mut line_y)=(0.,0.);
     loop {
         let mut end=None;
-        for (i,page) in pages.pages.iter().enumerate() {for band in &page.bands {for p in &band.placements {
+        for i in pages_with(core,pages,target) {for band in &pages.pages[i].bands {for p in &band.placements {
             if p.id!=target {continue;}
+            if let Some(part)=p.part {match part.at(line_y) {Some(y)=>return Some((i,p.y+part.at(row_y).unwrap_or(y))),None=>continue}}
             if p.atomic {return Some((i,p.y+row_y));}
             let mut y=p.y;
             for line in &p.lines {
@@ -54,31 +61,19 @@ pub(super) fn anchor_location(core:&Core,pages:&super::layout::Pages,pos:Pos) ->
             }
         }}}
         if end.is_some() {return end;}
-        let (table,row,_)=core.cell_of(target)?;
-        row_y=render::table_row_top(core.table(table)?,row,pages.table_rows.get(&table));target=table;
+        let (table,row,col)=core.cell_of(target)?;let t=core.table(table)?;
+        let top=render::table_row_top(t,row,pages.table_rows.get(&table));
+        line_y+=top+pages.in_cell(table,t,(row,col),target,if target==pos.block {pos.offset} else {0});row_y+=top;target=table;
     }
 }
 
 impl WriterView {
-    /// `c1`, `c2`, … — never reuse an id a deleted comment had.
-    fn next_comment_id(&self) -> String {
-        let max = self
-            .core
-            .doc
-            .comments
-            .iter()
-            .filter_map(|c| c.id.strip_prefix('c').and_then(|n| n.parse::<u64>().ok()))
-            .max()
-            .unwrap_or(0);
-        format!("c{}", max + 1)
-    }
-
     /// 新建批注 / ⌥⌘M result: wrap the current selection in a comment anchor
     /// and append the note. `apply_marks` covers a multi-block selection;
     /// `target` already filtered out code blocks.
     pub fn add_comment(&mut self, text: &str, date: &str, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
-        let id = self.next_comment_id();
+        let id = self.core.next_comment_id();
         let note = Comment::new(id.clone(), crate::settings::text("我"), date, text);
         // `apply_marks` takes a Copy closure; capture a &str.
         let anchor = id.as_str();
@@ -203,9 +198,11 @@ impl WriterView {
         let setup = self.page_setup();
         let (_, ph) = setup.size_px();
         let mut chips: Vec<(&Comment, usize, f32)> = vec![];
+        let mut facts=self.facts.borrow_mut();
+        let anchors=facts.anchors(&self.core.doc.blocks);
         for c in &self.core.doc.comments {
-            if let Some((block,r))=comment_anchor(&self.core.doc.blocks,&c.id)
-                && let Some((page,y))=anchor_location(&self.core,&self.pages,Pos::new(block,r.start))
+            if let Some(&(block,start))=anchors.get(c.id.as_str())
+                && let Some((page,y))=anchor_location(&self.core,&self.pages,Pos::new(block,start))
             {
                 chips.push((c, page, y));
             }

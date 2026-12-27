@@ -182,6 +182,54 @@ fn compute_ppmt(
     Ok(payment - ipmt)
 }
 
+/// pureoffice: schedules with more periods than this are not walked through one
+/// period at a time, that would take from milliseconds to forever.
+pub(super) const LONG_SCHEDULE: f64 = 100_000.0;
+
+/// pureoffice: the interest and the principal paid in all periods from `start` to
+/// `end`, what `compute_ipmt` and `compute_ppmt` add up to.
+fn compute_paid(
+    rate: f64,
+    nper: f64,
+    pv: f64,
+    start: f64,
+    end: f64,
+    period_start: bool,
+) -> Result<(f64, f64), (Error, String)> {
+    let payment = compute_payment(rate, nper, pv, 0.0, period_start)?;
+    if end >= nper + 1.0 {
+        return Err((Error::NUM, format!("Period must be between 1 and {}", nper + 1.0)));
+    }
+    // A payment at the beginning of the first period has no interest in it
+    let paid_at_once = period_start && start == 1.0;
+    let count = if paid_at_once { end - 1.0 } else { end - start + 1.0 };
+    // With q = 1 + rate the principal in period k is -pv rate q^(k-1-nper) / (1 - q^-nper),
+    // the interest is -pv rate (1 - q^(k-1-nper)) / (1 - q^-nper). Nothing here is the
+    // difference of two numbers that are almost the same.
+    let log = rate.ln_1p();
+    let all = -(-nper * log).exp_m1();
+    let part = -(-count * log).exp_m1();
+    let left = (end - nper) * log;
+    let principal = left.exp() * part;
+    // count log - part
+    let m = count * log;
+    let curve = if m < 0.01 {
+        m * m * (0.5 - m * (1.0 / 6.0 - m * (1.0 / 24.0 - m * (1.0 / 120.0 - m / 720.0))))
+    } else {
+        m - part
+    };
+    // 1 - log / rate
+    let gap = if rate < 1e-3 {
+        rate * (0.5 - rate * (1.0 / 3.0 - rate * (0.25 - rate * 0.2)))
+    } else {
+        (rate - log) / rate
+    };
+    let interest = rate / log * (curve - left.exp_m1() * part + principal * gap);
+    let factor = if period_start { -pv / all / (1.0 + rate) } else { -pv / all };
+    let at_once = if paid_at_once { payment } else { 0.0 };
+    Ok((interest * factor, principal * factor + at_once))
+}
+
 // These formulas revolve around compound interest and annuities.
 // The financial functions pv, rate, nper, pmt and fv:
 // rate = interest rate per period
@@ -904,8 +952,8 @@ impl<'a> Model<'a> {
 
     // XNPV(rate, values, dates)
     pub(crate) fn fn_xnpv(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let arg_count = args.len();
-        if !(2..=3).contains(&arg_count) {
+        // pureoffice: the dates are not optional, without them this was out of bounds
+        if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
         let rate = match self.get_number(&args[0], cell) {
@@ -1614,11 +1662,11 @@ impl<'a> Model<'a> {
             Err(s) => return s,
         };
         let start_period = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f.ceil() as i32,
+            Ok(f) => f.ceil(),
             Err(s) => return s,
         };
         let end_period = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.trunc() as i32,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         // 0 at the end of the period, 1 at the beginning of the period
@@ -1645,12 +1693,20 @@ impl<'a> Model<'a> {
                 "start period should come before end period".to_string(),
             );
         }
-        if rate <= 0.0 || nper <= 0.0 || pv <= 0.0 || start_period < 1 {
+        if rate <= 0.0 || nper <= 0.0 || pv <= 0.0 || start_period < 1.0 {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         }
+        // pureoffice: one by one they would take forever
+        if end_period - start_period >= LONG_SCHEDULE {
+            return match compute_paid(rate, nper, pv, start_period, end_period, period_type) {
+                Ok((interest, _)) => CalcResult::Number(interest),
+                Err((error, message)) => CalcResult::new_error(error, cell, message),
+            };
+        }
         let mut result = 0.0;
-        for period in start_period..=end_period {
-            result += match compute_ipmt(rate, period as f64, nper, pv, 0.0, period_type) {
+        for index in 0..=(end_period - start_period) as i64 {
+            let period = start_period + index as f64;
+            result += match compute_ipmt(rate, period, nper, pv, 0.0, period_type) {
                 Ok(f) => f,
                 Err(error) => {
                     return CalcResult::Error {
@@ -1682,11 +1738,11 @@ impl<'a> Model<'a> {
             Err(s) => return s,
         };
         let start_period = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f.ceil() as i32,
+            Ok(f) => f.ceil(),
             Err(s) => return s,
         };
         let end_period = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.trunc() as i32,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         // 0 at the end of the period, 1 at the beginning of the period
@@ -1713,12 +1769,20 @@ impl<'a> Model<'a> {
                 "start period should come before end period".to_string(),
             );
         }
-        if rate <= 0.0 || nper <= 0.0 || pv <= 0.0 || start_period < 1 {
+        if rate <= 0.0 || nper <= 0.0 || pv <= 0.0 || start_period < 1.0 {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         }
+        // pureoffice: one by one they would take forever
+        if end_period - start_period >= LONG_SCHEDULE {
+            return match compute_paid(rate, nper, pv, start_period, end_period, period_type) {
+                Ok((_, principal)) => CalcResult::Number(principal),
+                Err((error, message)) => CalcResult::new_error(error, cell, message),
+            };
+        }
         let mut result = 0.0;
-        for period in start_period..=end_period {
-            result += match compute_ppmt(rate, period as f64, nper, pv, 0.0, period_type) {
+        for index in 0..=(end_period - start_period) as i64 {
+            let period = start_period + index as f64;
+            result += match compute_ppmt(rate, period, nper, pv, 0.0, period_type) {
                 Ok(f) => f,
                 Err(error) => {
                     return CalcResult::Error {

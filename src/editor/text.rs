@@ -57,7 +57,8 @@ impl TextLayout {
 
     fn row_for(&self, index: usize) -> usize {
         // Prefer the row that starts at `index` (caret after a wrap goes down).
-        for (i, r) in self.rows.iter().enumerate() {
+        let from = self.rows.partition_point(|r| r.range.end < index);
+        for (i, r) in self.rows.iter().enumerate().skip(from) {
             let last_of_hard = self.rows.get(i + 1).is_none_or(|n| n.hard != r.hard);
             if index >= r.range.start && (index < r.range.end || (last_of_hard && index == r.range.end)) {
                 return i;
@@ -105,10 +106,7 @@ impl TextLayout {
         let ri = if local_y < px(0.) {
             0
         } else {
-            self.rows
-                .iter()
-                .position(|r| local_y < r.y + r.h)
-                .unwrap_or(self.rows.len() - 1)
+            self.rows.partition_point(|r| r.y + r.h <= local_y).min(self.rows.len() - 1)
         };
         self.index_in_row(ri, p.x)
     }
@@ -128,9 +126,12 @@ impl TextLayout {
     }
 
     /// Rectangles covering `range` (window coords), one per row.
-    pub fn rects_for(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    pub fn rects_for(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> { self.rects_in(range, 0..self.rows.len()) }
+
+    /// Those of `range` in these rows.
+    pub fn rects_in(&self, range: Range<usize>, rows: Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut out = vec![];
-        for (ri, r) in self.rows.iter().enumerate() {
+        for (ri, r) in self.rows.iter().enumerate().take(rows.end).skip(rows.start) {
             let a = range.start.max(r.range.start);
             let b = range.end.min(r.range.end);
             let last_of_hard = self.rows.get(ri + 1).is_none_or(|n| n.hard != r.hard);
@@ -151,6 +152,45 @@ impl TextLayout {
         }
         out
     }
+
+    /// The hard lines with a row between `top` and `bottom` (from the top of
+    /// the element), each with all of its rows.
+    pub fn lines_between(&self, top: Pixels, bottom: Pixels) -> Vec<(usize, Range<usize>)> {
+        let mut out = vec![];
+        let mut at = self.rows.partition_point(|r| r.y + r.h < top);
+        while let Some(r) = self.rows.get(at).filter(|r| r.y <= bottom) {
+            let from = self.rows[..at].partition_point(|o| o.hard < r.hard);
+            at += self.rows[at..].partition_point(|o| o.hard == r.hard);
+            out.push((r.hard, from..at));
+        }
+        out
+    }
+
+    /// Only the lines on screen, and one line height around it for glyphs
+    /// that reach out of their row.
+    pub(super) fn paint_lines(&self, bounds: Bounds<Pixels>, dx: Pixels, align: &Align, window: &mut Window, cx: &mut App) {
+        let align = match align {
+            Align::Left => TextAlign::Left,
+            Align::Center => TextAlign::Center,
+            Align::Right => TextAlign::Right,
+            Align::Justify => TextAlign::Left,
+        };
+        let (lh, mask) = (self.line_height, window.content_mask().bounds);
+        for (hi, rows) in self.lines_between(mask.top() - bounds.top() - lh, mask.bottom() - bounds.top() + lh) {
+            let line = &self.lines[hi].1;
+            let tops: Vec<Pixels> = self.rows[rows].iter().map(|r| r.y + r.base_dy).collect();
+            let o = point(bounds.left() + dx, bounds.top());
+            let _ = line.paint_background_rows(o, lh, &tops, align, Some(bounds), window, cx);
+            let _ = line.paint_rows(o, lh, &tops, align, Some(bounds), window, cx);
+        }
+    }
+}
+
+/// The caret at `p`: the accent, 2pt wide, the font's ascent + descent tall.
+pub(super) fn paint_caret(p: Point<Pixels>, font: f32, line_height: Pixels, window: &mut Window) {
+    let font_h = px(font * 1.18);
+    let top = p.y + (line_height - font_h) / 2.;
+    window.paint_quad(fill(Bounds::new(point(p.x, top), size(px(2.), font_h)), Theme::caret()).corner_radii(px(1.)));
 }
 
 fn prev_char(s: &str, i: usize) -> usize {
@@ -558,6 +598,9 @@ fn font_for(spec: &TextSpec, m: &Marks) -> Font {
         style: if m.italic || spec.italic { FontStyle::Italic } else { FontStyle::Normal },
     }
 }
+
+/// What a theme changes about how wide a paragraph's text is.
+pub fn faces() -> (&'static str, &'static str, f32) { (theme::body_font(), theme::mono_font(), bold_weight().0) }
 
 /// `strong { font-weight }` (700).
 fn bold_weight() -> FontWeight {
@@ -973,12 +1016,6 @@ impl Element for RichTextElement {
         let cache = self.cache.borrow();
         let Some(layout) = cache.get(&self.id) else { return };
         let lh = layout.line_height;
-        let gpui_align = match self.align {
-            Align::Left => TextAlign::Left,
-            Align::Center => TextAlign::Center,
-            Align::Right => TextAlign::Right,
-            Align::Justify => TextAlign::Left,
-        };
         // Inline code chips behind the text: a grey chip with a 1pt rim,
         // radius 3, 4.5pt beyond the glyphs.
         if !self.text.is_empty() && !self.spec.mono {
@@ -1043,12 +1080,7 @@ impl Element for RichTextElement {
             }
         }
         let dx = if self.text.is_empty() { px(self.placeholder_dx) } else { px(0.) };
-        for (hi, (_, line)) in layout.lines.iter().enumerate() {
-            let tops: Vec<Pixels> = layout.rows.iter().filter(|r| r.hard == hi).map(|r| r.y + r.base_dy).collect();
-            let o = point(bounds.left() + dx, bounds.top());
-            let _ = line.paint_background_rows(o, lh, &tops, gpui_align, Some(bounds), window, cx);
-            let _ = line.paint_rows(o, lh, &tops, gpui_align, Some(bounds), window, cx);
-        }
+        layout.paint_lines(bounds, dx, &self.align, window, cx);
         for eq in prepaint.iter() {
             let o = eq.origin;
             match &eq.geom.body {
@@ -1106,10 +1138,7 @@ impl Element for RichTextElement {
             } else {
                 layout.position_for(c)
             };
-            // The caret: the accent, 2pt wide, the font's ascent + descent tall.
-            let font_h = px(self.spec.size * 1.18);
-            let top = p.y + (lh - font_h) / 2.;
-            window.paint_quad(fill(Bounds::new(point(p.x, top), size(px(2.), font_h)), Theme::caret()).corner_radii(px(1.)));
+            paint_caret(p, self.spec.size, lh, window);
         }
     }
 }
@@ -1434,6 +1463,43 @@ pub fn hit_test(cache: &LayoutCache, p: Point<Pixels>, candidates: &[BlockId]) -
     Some(Pos::new(id, l.index_for(p)))
 }
 
+#[cfg(test)]
+mod line_tests {
+    // Not `*`: that brings GPUI's `test` along.
+    use super::{Bounds, Row, TextLayout, px};
+
+    /// Hard lines of 1, 3, 1, 2 and 1 rows; the last row of line 1 is taller.
+    fn layout() -> TextLayout {
+        let (mut rows, mut y) = (vec![], 0.);
+        for (hard, n) in [1, 3, 1, 2, 1].into_iter().enumerate() {
+            for i in 0..n {
+                let h = if (hard, i) == (1, 2) { 50. } else { 20. };
+                rows.push(Row { range: 0..0, hard, y: px(y), h: px(h), base_dy: px(0.), x0: px(0.), align_dx: px(0.) });
+                y += h;
+            }
+        }
+        TextLayout { bounds: Bounds::default(), lines: vec![], rows, line_height: px(20.), mono: false, eqs: vec![], buttons: vec![] }
+    }
+
+    #[test]
+    fn lines_between_finds_every_line_on_screen_with_all_its_rows() {
+        let l = layout();
+        let all = vec![(0, 0..1), (1, 1..4), (2, 4..5), (3, 5..7), (4, 7..8)];
+        assert_eq!(l.lines_between(px(-100.), px(1000.)), all);
+        for top in -30..220 {
+            for height in [0, 1, 15, 45, 90] {
+                let (top, bottom) = (px(top as f32), px((top + height) as f32));
+                let want: Vec<_> = all.iter().filter(|(_, rows)| l.rows[rows.clone()].iter().any(|r| r.y + r.h >= top && r.y <= bottom)).cloned().collect();
+                assert_eq!(l.lines_between(top, bottom), want, "{top:?}..{bottom:?}");
+            }
+        }
+        assert_eq!(l.lines_between(px(300.), px(400.)), vec![]);
+        assert_eq!(l.lines_between(px(-90.), px(-50.)), vec![]);
+        // A line scrolled in halfway keeps the rows above the screen.
+        assert_eq!(l.lines_between(px(65.), px(66.)), vec![(1, 1..4)]);
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     /// 不加粗 beats the weight a heading's text has of itself; 加粗 beats both.
@@ -1447,6 +1513,29 @@ mod tests {
         assert_eq!(super::font_for(&spec, &m).weight, gpui::FontWeight::NORMAL);
         m.bold = true;
         assert!(super::font_for(&spec, &m).weight.0 >= 600.);
+    }
+
+    /// A run in another face of the same colour keeps it, in the faces that
+    /// stand in for a font without the characters too (vendor/PATCHES.md 29, 30).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bold_within_a_line() {
+        use crate::model::{Marks, RichText};
+        let system = gpui::mac_text_system();
+        let spec = crate::writer::render::spec_for(&crate::writer::layout::run_style(&crate::model::BlockKind::Text, 0), 1.);
+        for font in [None, Some("Arial"), Some("Times New Roman")] {
+            let plain = Marks { font: font.map(Into::into), ..Default::default() };
+            let mut t = RichText::default();
+            t.push("a字", plain.clone());
+            t.push("b字", Marks { bold: true, ..plain.clone() });
+            t.push("c字", plain.clone());
+            t.push("d字", Marks { italic: true, ..plain });
+            let line = system.shape_line(t.text.clone().into(), gpui::px(14.), &super::build_runs(&t, &spec, None, None), None);
+            let face = |i: usize| line.runs.iter().find(|r| r.glyphs.iter().any(|g| g.index == i)).unwrap().font_id;
+            for at in [0, 1] {
+                assert!(face(at) == face(8 + at) && face(at) != face(4 + at) && face(at) != face(12 + at), "{font:?} {at}");
+            }
+        }
     }
 
     /// Editor text shapes CJK through CoreText's PingFang fallback, while CJK

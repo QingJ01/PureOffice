@@ -25,7 +25,9 @@ fn quick(id: &'static str, zh: &'static str, en: &'static str, icon: &'static st
     C::new(id, zh, en, icon, move |v, _, cx| v.quick_function(f, cx))
 }
 
-pub fn ribbon() -> Ribbon<SheetView> {
+pub fn ribbon() -> Rc<Ribbon<SheetView>> { crate::ribbon::shared(build) }
+
+fn build() -> Ribbon<SheetView> {
     let bold = C::new("sh-b", "加粗", "Bold", "text_bold", |v, _, cx| v.toggle_style("font.b", |s| s.font.b, cx)).keys("⌘B").on(|v| v.active_style().font.b);
     let italic = C::new("sh-i", "倾斜", "Italic", "text_italic", |v, _, cx| v.toggle_style("font.i", |s| s.font.i, cx)).keys("⌘I").on(|v| v.active_style().font.i);
     let under = C::new("sh-u", "下划线", "Underline", "text_underline", |v, _, cx| v.toggle_style("font.u", |s| s.font.u, cx)).keys("⌘U").on(|v| v.active_style().font.u);

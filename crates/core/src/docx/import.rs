@@ -26,6 +26,9 @@ pub struct ImportOptions<'a> {
     /// The library's root directory (Store::root_dir): embedded media is
     /// written under `<root>/assets`. None keeps embedded media in data URIs.
     pub library_root: Option<&'a std::path::Path>,
+    /// Make 分栏 of the tables that are written for them. The library's editor
+    /// has them side by side; pages have them as a table without lines.
+    pub columns: bool,
 }
 
 /// An imported document plus its page setup (for `Meta.page`), and what
@@ -116,6 +119,8 @@ struct RevisionWrapper {
     /// Inside a w:hyperlink.
     linked: bool,
     text_nodes: usize,
+    /// How deep the picture is that the scan is in.
+    drawing: Option<usize>,
 }
 
 fn revision_unsupported(part: &str, reason: &str) -> ImportError {
@@ -175,16 +180,21 @@ fn is_wordprocessing_namespace(namespace: &str) -> bool {
     namespace == WORD_NS || namespace == STRICT_WORD_NS
 }
 
+/// `path` is that of `end` in the body, or in a cell of a table there, however deep.
+fn in_body_or_cell(path: &[&str], end: &[&str]) -> bool {
+    let Some(mut rest) = path.strip_prefix(&["w:document", "w:body"]) else { return false };
+    while let Some(inner) = rest.strip_prefix(&["w:tbl", "w:tr", "w:tc"]) { rest = inner; }
+    rest == end
+}
+
 fn supported_revision_path(stack: &[RevisionFrame]) -> bool {
     let path: Vec<&str> = stack.iter().map(|frame| frame.raw.as_str()).collect();
-    let body = ["w:document", "w:body", "w:p"];
-    let cell = ["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p"];
-    (path.as_slice() == body || path.as_slice() == cell) && stack.iter().all(|frame| frame.namespace == WORD_NS)
+    in_body_or_cell(&path, &["w:p"]) && stack.iter().all(|frame| frame.namespace == WORD_NS)
 }
 
 fn supported_row_revision_path(stack: &[RevisionFrame]) -> bool {
-    stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:tbl", "w:tr", "w:trPr"])
-        && stack.iter().all(|frame| frame.namespace == WORD_NS)
+    let path: Vec<&str> = stack.iter().map(|frame| frame.raw.as_str()).collect();
+    in_body_or_cell(&path, &["w:tbl", "w:tr", "w:trPr"]) && stack.iter().all(|frame| frame.namespace == WORD_NS)
 }
 
 fn check_revision_wrapper_attributes(attrs: &[RevisionAttribute], part: &str) -> Result<(), ImportError> {
@@ -210,15 +220,10 @@ fn check_property_revision(stack: &[RevisionFrame], frame: &RevisionFrame, attrs
         let expected_parent = if frame.local == "rPrChange" { "rPr" } else { "pPr" };
         let parent_ok = stack.last().is_some_and(|p| p.local == expected_parent && p.namespace == WORD_NS);
         let path: Vec<&str> = stack.iter().map(|p| p.raw.as_str()).collect();
-        let run_body: &[&str] = &["w:document", "w:body", "w:p", "w:r", "w:rPr"];
-        let run_cell: &[&str] = &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p", "w:r", "w:rPr"];
         // The base text of a 拼音指南 is runs of its own.
         let mut run_path = path.clone();
         if path.ends_with(&["w:r", "w:ruby", "w:rubyBase", "w:r", "w:rPr"]) { run_path.drain(path.len() - 4..path.len() - 1); }
-        let para_body: &[&str] = &["w:document", "w:body", "w:p", "w:pPr"];
-        let para_cell: &[&str] = &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p", "w:pPr"];
-        let path_ok = if frame.local == "rPrChange" { run_path.as_slice() == run_body || run_path.as_slice() == run_cell }
-            else { path.as_slice() == para_body || path.as_slice() == para_cell };
+        let path_ok = if frame.local == "rPrChange" { in_body_or_cell(&run_path, &["w:p", "w:r", "w:rPr"]) } else { in_body_or_cell(&path, &["w:p", "w:pPr"]) };
         if frame.raw != format!("w:{}", frame.local) || frame.namespace != WORD_NS || !parent_ok || !path_ok { return Err(fail()); }
         let mut seen_attrs = HashSet::new();
         for a in attrs {
@@ -280,6 +285,9 @@ fn unsupported_revision_context(part: &str, stack: &[RevisionFrame], fallback: &
 }
 
 fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, attrs: &[RevisionAttribute], wrapper: &mut RevisionWrapper, part: &str, empty: bool) -> Result<bool, ImportError> {
+    if wrapper.drawing.is_some() {
+        return if matches!(frame.local.as_str(), "txbx" | "txbxContent") { Err(unsupported_revision_context(part, stack, "text-box revisions, including WordArt (艺术字), are unsupported")) } else { Ok(false) };
+    }
     if frame.namespace != WORD_NS || frame.raw != format!("w:{}", frame.local) {
         return Err(revision_unsupported(part, "tracked content uses a namespace alias or rebound name"));
     }
@@ -294,6 +302,11 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
         }
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "t" && wrapper.insert => {}
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "delText" && !wrapper.insert => {}
+        // A picture is new, or deleted, as a block; `validate_revision_paragraph` sees that it is one.
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "drawing" && !empty => {
+            wrapper.text_nodes += 1;
+            wrapper.drawing = Some(stack.len() + 1);
+        }
         // A 域's parts; which fields may be tracked, `FieldRevisionPreflight` decides.
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == if wrapper.insert { "instrText" } else { "delInstrText" } => {}
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "fldChar" => {
@@ -319,7 +332,7 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
             } else {
                 let mut seen_type = false;
                 for attr in attrs.iter().filter(|attr| attr.raw != "xmlns" && !attr.raw.starts_with("xmlns:")) {
-                    if attr.raw != "w:type" || attr.namespace != WORD_NS || attr.local != "type" || attr.value != "textWrapping" || seen_type {
+                    if attr.raw != "w:type" || attr.namespace != WORD_NS || attr.local != "type" || !matches!(attr.value.as_str(), "textWrapping" | "page") || seen_type {
                         return Err(revision_unsupported(part, "tracked break attributes are not consumed losslessly"));
                     }
                     seen_type = true;
@@ -448,7 +461,7 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         if wrapper.is_some() { return Err(revision_unsupported(part, "nested tracked wrappers are not supported")); }
         check_revision_wrapper_attributes(&attrs, part)?;
         if empty { return Err(revision_unsupported(part, "empty tracked wrapper has no text")); }
-        *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", linked, text_nodes: 0 });
+        *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", linked, text_nodes: 0, drawing: None });
     } else if let Some(active) = wrapper.as_mut() {
         frame.tracked_token = check_tracked_descendant(stack, &frame, &attrs, active, part, empty)?;
     }
@@ -507,6 +520,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
                     return Err(revision_unsupported(part, "property revision has no previous property set"));
                 }
                 if stack.last().is_some_and(|frame| frame.tracked_token) && let Some(active) = wrapper.as_mut() { active.text_nodes += 1; }
+                if let Some(active) = wrapper.as_mut() { active.drawing.take_if(|depth| *depth == stack.len()); }
                 if wrapper.as_ref().is_some_and(|active| active.depth == stack.len()) {
                     if wrapper.as_ref().is_some_and(|active| active.text_nodes == 0) { return Err(revision_unsupported(part, "tracked wrapper has no text node")); }
                     wrapper = None;
@@ -519,7 +533,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
                 }
                 let text = text.unescape().map_err(|e| ImportError::Malformed(format!("{part}: XML text: {e}")))?;
                 if stack.is_empty() && !text.trim().is_empty() { return Err(ImportError::Malformed(format!("{part}: non-whitespace text outside the XML root"))); }
-                if let Some(active) = wrapper.as_mut() {
+                if let Some(active) = wrapper.as_mut().filter(|active| active.drawing.is_none()) {
                     if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText" | "w:instrText" | "w:delInstrText")) {
                         if !text.is_empty() { active.text_nodes += 1; }
                     } else if !text.trim().is_empty() {
@@ -532,7 +546,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
                 if wrapper.is_some() && stack.last().is_some_and(|frame| frame.tracked_token) {
                     return Err(revision_unsupported(part, "tracked tab or break element has CDATA content"));
                 }
-                if let Some(active) = wrapper.as_mut() {
+                if let Some(active) = wrapper.as_mut().filter(|active| active.drawing.is_none()) {
                     if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText" | "w:instrText" | "w:delInstrText")) {
                         if !text.into_inner().is_empty() { active.text_nodes += 1; }
                     } else {
@@ -707,6 +721,8 @@ struct FieldRevisionPreflight<'a> {
     part: &'a str,
     fields: Vec<OpenField>,
     in_revision: bool,
+    /// How many tables it is in.
+    tables: usize,
 }
 
 /// Tracked text may be in a 域 the model keeps (its runs carry the code, its
@@ -827,6 +843,7 @@ impl FieldRevisionPreflight<'_> {
 
     fn cell(&mut self, tc: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
         let scope = parent.nested(tc);
+        self.tables += 1;
         for child in tc.children.iter().filter_map(Node::el) {
             match child.name.as_str() {
                 "w:p" => self.paragraph(child, &scope)?,
@@ -834,24 +851,18 @@ impl FieldRevisionPreflight<'_> {
                 _ => {}
             }
         }
+        self.tables -= 1;
         Ok(())
     }
 
     fn table(&mut self, table: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
         let scope = parent.nested(table);
         let rows: Vec<_> = table.els("w:tr").collect();
-        let has_row_revisions = validate_row_revision_table(table)? || column_import::read(table)?.is_some();
+        let has_row_revisions = validate_row_revision_table(table, self.tables > 0)? || column_import::read(table)?.is_some();
         if !has_row_revisions && table_is_callout(table) {
             if let Some(row) = rows.first() {
                 let row_scope = scope.nested(row);
                 if let Some(tc) = row.els("w:tc").next() { self.cell(tc, &row_scope)?; }
-            }
-            return Ok(());
-        }
-        if !has_row_revisions && table_is_borderless_grid(table) {
-            if let Some(row) = rows.first() {
-                let row_scope = scope.nested(row);
-                for tc in row.els("w:tc") { self.cell(tc, &row_scope)?; }
             }
             return Ok(());
         }
@@ -909,15 +920,11 @@ fn validate_field_revision_associations(document: &[Node], part: &str) -> Result
     let root_scope = FieldNamespaceScope::default().nested(root);
     let Some(body) = root.el("w:body") else { return Ok(()); };
     let body_scope = root_scope.nested(body);
-    let mut preflight = FieldRevisionPreflight { part, fields: Vec::new(), in_revision: false };
+    let mut preflight = FieldRevisionPreflight { part, fields: Vec::new(), in_revision: false, tables: 0 };
     for child in body.children.iter().filter_map(Node::el) {
         preflight.body_item(child, &body_scope)?;
     }
     Ok(())
-}
-
-fn revision_overlaps_prefix(text: &RichText, cut: usize) -> bool {
-    cut > 0 && text.spans().any(|(range, marks)| range.start < cut && (marks.tracked.is_some() || marks.format_revision.is_some()))
 }
 
 fn revision_property_error(part: &str, reason: &str) -> ImportError {
@@ -1039,6 +1046,8 @@ fn validate_paragraph_property_state(ppr: &El, skip_change: bool, part: &str) ->
     let mut seen = HashSet::new();
     for child in ppr.children.iter().filter_map(Node::el) {
         if skip_change && child.name == "w:pPrChange" { continue; }
+        // Its end can be new, or deleted, as well.
+        if skip_change && child.name == "w:rPr" && child.namespace_uri == WORD_NS && child.children.iter().filter_map(Node::el).all(|mark| mark.namespace_uri == WORD_NS && matches!(mark.name.as_str(), "w:ins" | "w:del")) { continue; }
         if child.name != format!("w:{}", child.name.rsplit(':').next().unwrap_or(&child.name)) || child.namespace_uri != WORD_NS {
             return Err(revision_property_error(part, "paragraph revision properties use a namespace alias or rebound name"));
         }
@@ -1099,9 +1108,6 @@ fn validate_revision_property_states(p: &El, part: &str) -> Result<(), ImportErr
         let old: Vec<_> = changes[0].els("w:pPr").collect();
         if old.len() != 1 { return Err(revision_property_error(part, "paragraph history has duplicate or missing previous property sets")); }
         validate_paragraph_property_state(old[0], false, part)?;
-        if current.el("w:rPr").is_some_and(|rpr| rpr.els("w:ins").next().is_some() || rpr.els("w:del").next().is_some()) {
-            return Err(revision_property_error(part, "paragraph-mark and paragraph-format histories overlap"));
-        }
     }
     fn walk(el: &El, part: &str) -> Result<(), ImportError> {
         if el.name == "w:r" {
@@ -1159,39 +1165,31 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     let style = projected.style.as_deref().unwrap_or_default();
     let name = imp.styles.get(style).map(|style| style.name.as_str()).unwrap_or_default();
     let id = style.to_lowercase();
-    if id == "title" || name == "title" { return Err(unsupported("title paragraphs do not retain ordinary editable block semantics")); }
     if is_toc_style(&id, name) {
         return Err(unsupported("TOC paragraphs are skipped by the importer"));
     }
     if id == "code" || name == "code" { return Err(unsupported("code paragraphs merge runs into a block without tracked-text semantics")); }
-    if (name.contains("quote") || id.contains("quote")) && has_tracked_text_revision(p, false) { return Err(unsupported("tracked text in quote paragraphs is outside the ordinary-text path")); }
-    if id == "caption" || name == "caption" || name == "题注" { return Err(unsupported("caption text is flattened by the importer")); }
     let class = classify(imp, projected);
     let ppr = p.el("w:pPr");
-    let has_paragraph_mark = ppr.and_then(|props| props.el("w:rPr")).is_some_and(|rpr| rpr.el("w:ins").is_some() || rpr.el("w:del").is_some());
-    if has_paragraph_mark && !matches!(class, K::Text) { return Err(unsupported("paragraph-boundary revisions require a plain text paragraph")); }
-    if ppr.and_then(|props| props.el("w:pPrChange")).is_some()
-        && matches!(class, K::Title | K::Code | K::Caption | K::Divider | K::Skip)
-    { return Err(unsupported("paragraph-format revisions are not retained for this paragraph kind")); }
-    match class {
-        K::Heading(_) if !projected.baked => {
-            let cut = number_prefix_end(&projected.text.text);
-            if revision_overlaps_prefix(&projected.text, cut) {
-                return Err(unsupported("revision overlaps the heading number prefix removed by the importer"));
-            }
-        }
-        K::Todo(_) => {
-            let cut = marker_end(&projected.text.text);
-            if revision_overlaps_prefix(&projected.text, cut) {
-                return Err(unsupported("revision overlaps the todo marker removed by the importer"));
-            }
-        }
-        _ => {}
+    let marks = ppr.and_then(|props| props.el("w:rPr")).map_or(0, |rpr| rpr.els("w:ins").count() + rpr.els("w:del").count());
+    if marks > 1 { return Err(unsupported("paragraph has duplicate or conflicting paragraph-mark revisions")); }
+    // Pictures become blocks of their own, new or deleted with their run; the rest a paragraph can be divided by has no such end.
+    let new_pictures = projected.images.iter().filter(|image| image.tracked.is_some()).count();
+    if marks == 1 && (new_pictures < projected.images.len() || !projected.textboxes.is_empty() || !projected.charts.is_empty() || projected.page_breaks.iter().any(Option::is_none)) {
+        return Err(unsupported("paragraph-mark revision on a paragraph with an object of its own"));
     }
-    let divider = ppr.and_then(|ppr| ppr.el("w:pBdr")).is_some_and(|borders| borders.el("w:bottom").is_some_and(|border| !matches!(border.attr("w:val"), Some("none" | "nil"))));
-    if divider && projected.text.text.trim().is_empty() { return Err(unsupported("divider paragraphs discard their text")); }
+    if tracked_drawings(p, false) != new_pictures { return Err(unsupported("tracked wrapper contains a drawing that is not a picture")); }
+    if ppr.and_then(|props| props.el("w:pPrChange")).is_some()
+        && matches!(class, K::Title | K::Code | K::Divider | K::Skip)
+    { return Err(unsupported("paragraph-format revisions are not retained for this paragraph kind")); }
     if ppr.and_then(|ppr| ppr.el("w:sectPr")).is_some() { return Err(unsupported("paragraph section breaks are not an ordinary text target")); }
     Ok(())
+}
+
+/// How many `w:drawing` in `el` are inserted or deleted.
+fn tracked_drawings(el: &El, tracked: bool) -> usize {
+    let tracked = tracked || el.namespace_uri == WORD_NS && matches!(el.name.as_str(), "w:ins" | "w:del");
+    usize::from(tracked && el.name == "w:drawing") + el.children.iter().filter_map(Node::el).map(|child| tracked_drawings(child, tracked)).sum::<usize>()
 }
 
 fn table_row_revision(tr: &El) -> Option<Tracked> {
@@ -1356,7 +1354,9 @@ fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static st
     Ok(Some(SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }))
 }
 
-fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
+/// Whether rows of `table` are new or deleted. Some of them only in a table of the body without
+/// merged cells; if all of them are, the table is, and may be any.
+fn validate_row_revision_table(table: &El, nested: bool) -> Result<bool, ImportError> {
     let rows: Vec<_> = table.els("w:tr").collect();
     let has_markers = rows.iter().any(|row| row.els("w:trPr").any(|props| props.el("w:ins").is_some() || props.el("w:del").is_some()));
     if !has_markers { return Ok(false); }
@@ -1371,8 +1371,17 @@ fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
     if rows.is_empty() || table.els("w:tblGrid").count() != 1 || table.els("w:tblPr").count() > 1 {
         return Err(fail("table row revisions require one nonempty table grid"));
     }
-    let grid_cols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0);
-    let ncols = grid_cols;
+    let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0);
+    if revisions.iter().all(Option::is_some) {
+        let marks = |row: &&El| row.els("w:trPr").count() == 1 && row.el("w:trPr").is_some_and(|props| {
+            let marks: Vec<_> = props.els("w:ins").chain(props.els("w:del")).collect();
+            marks.len() == 1 && marks[0].children.is_empty()
+        });
+        if ncols == 0 || !rows.iter().all(marks) { return Err(fail("table row revision marker is not canonical")); }
+        if revisions.iter().flatten().any(|mark| mark.kind != revisions[0].as_ref().unwrap().kind) { return Err(fail("mixed table row insertion and deletion revisions are unsupported")); }
+        return Ok(true);
+    }
+    if nested { return Err(fail("revisions of some rows require a top-level table")); }
     if ncols == 0 || rows.iter().any(|row| row.els("w:tc").count() != ncols) {
         return Err(fail("table row revisions require a rectangular cell grid"));
     }
@@ -1403,19 +1412,28 @@ fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
             }
         }
     }
-    if revisions.iter().all(Option::is_some) {
-        return Err(fail("table row revisions require at least one unaffected baseline row"));
-    }
     Ok(true)
 }
 
-fn table_is_borderless_grid(table: &El) -> bool {
-    if table.els("w:tblGrid").any(|grid| grid.el("w:tblGridChange").is_some()) { return false; }
-    let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
-    let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
-        ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
-    });
-    table.els("w:tr").count() == 1 && ncols > 1 && borderless
+/// Whether a table says that it has no lines, around it or in it.
+fn table_is_plain(table: &El) -> bool {
+    let hidden = |line: &El| matches!(line.attr("w:val"), Some("none" | "nil"));
+    let Some((props, lines)) = table.el("w:tblPr").and_then(|props| Some((props, props.el("w:tblBorders")?))) else { return false };
+    ["w:top", "w:left", "w:bottom", "w:right"].iter().all(|side| lines.el(side).is_some_and(hidden))
+        // A style may have lines between the cells.
+        && ["w:insideH", "w:insideV"].iter().all(|side| lines.el(side).map_or(props.el("w:tblStyle").is_none(), hidden))
+        && table.els("w:tr").flat_map(|row| row.els("w:tc")).filter_map(|cell| cell.el("w:tcPr")?.el("w:tcBorders")).flat_map(|lines| &lines.children).filter_map(Node::el).all(hidden)
+}
+
+/// 分栏 as they are written: a row of cells without lines and with nothing but
+/// a width.
+fn table_is_columns(table: &El) -> bool {
+    let cells: Vec<_> = table.els("w:tr").flat_map(|row| row.els("w:tc")).collect();
+    table.els("w:tr").count() == 1 && (2..=crate::editor::core::MAX_COLUMNS).contains(&cells.len())
+        && table.el("w:tblGrid").is_some_and(|grid| grid.els("w:gridCol").count() == cells.len())
+        && table.els("w:tr").all(|row| row.el("w:trPr").is_none())
+        && cells.iter().filter_map(|cell| cell.el("w:tcPr")).flat_map(|props| &props.children).filter_map(Node::el).all(|prop| prop.name == "w:tcW")
+        && table_is_plain(table) && !table.els("w:tblGrid").any(|grid| grid.el("w:tblGridChange").is_some())
 }
 
 fn table_is_callout(table: &El) -> bool {
@@ -1430,62 +1448,21 @@ fn table_is_callout(table: &El) -> bool {
     bg_name(fill).is_some() || fill != "auto" && !fill.eq_ignore_ascii_case("FFFFFF")
 }
 
-fn paragraph_has_mark(p: &El) -> bool {
-    p.el("w:pPr").and_then(|ppr| ppr.el("w:rPr")).is_some_and(|rpr| rpr.el("w:ins").is_some() || rpr.el("w:del").is_some())
-}
-
-fn boundary_endpoint_format(p: &El, allow_mark: bool) -> Option<(Align, Option<ColorName>, crate::model::Paragraph)> {
-    if p.name != "w:p" || p.namespace_uri != WORD_NS || paragraph_has_mark(p) != allow_mark { return None; }
-    let ppr = p.el("w:pPr");
-    if ppr.is_some_and(|ppr| ["pStyle", "numPr", "outlineLvl", "pBdr", "sectPr", "pPrChange"].iter().any(|name| ppr.el(&format!("w:{name}")).is_some())) {
-        return None;
-    }
-    if let Some(rpr) = ppr.and_then(|ppr| ppr.el("w:rPr")) {
-        let markers: Vec<_> = rpr.children.iter().filter_map(Node::el).collect();
-        if !allow_mark || markers.len() != 1 || !matches!(markers[0].name.as_str(), "w:ins" | "w:del") { return None; }
-    } else if allow_mark {
-        return None;
-    }
-    if has_revision_object(p) { return None; }
-    let empty = El::default();
-    Some(parse_paragraph_properties(ppr.unwrap_or(&empty)))
-}
-
-fn validate_paragraph_mark_endpoints(parent: &El, part: &str) -> Result<(), ImportError> {
-    if !matches!(parent.name.as_str(), "w:body" | "w:tc") { return Ok(()); }
-    let children: Vec<_> = parent.children.iter().filter_map(Node::el).collect();
-    for (index, p) in children.iter().enumerate() {
-        if !paragraph_has_mark(p) { continue; }
-        let next = children.get(index + 1).and_then(|next| boundary_endpoint_format(next, false));
-        let left = boundary_endpoint_format(p, true);
-        if left.is_none() || next.is_none() || left != next {
-            return Err(revision_unsupported(part, "paragraph-mark revision has no compatible next paragraph in the same body or cell"));
-        }
-        let marks = p.el("w:pPr").and_then(|ppr| ppr.el("w:rPr")).map(|rpr| rpr.els("w:ins").count() + rpr.els("w:del").count()).unwrap_or(0);
-        if marks != 1 { return Err(revision_unsupported(part, "paragraph has duplicate or conflicting paragraph-mark revisions")); }
-    }
-    Ok(())
-}
-
 fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> Result<(), ImportError> {
     fn walk(el: &El, imp: &mut Imp, projected_texts: &mut FxHashMap<usize, (String, bool)>, part: &str) -> Result<(), ImportError> {
         if el.name == "w:p" {
             let projected = imp.para(el);
-            let has_tracked_marks = projected.text.spans().any(|(_, marks)| marks.tracked.is_some());
+            let has_tracked_marks = projected.text.spans().any(|(_, marks)| marks.tracked.is_some()) || projected.images.iter().any(|image| image.tracked.is_some());
             projected_texts.insert(el as *const El as usize, (projected.text.text.clone(), has_tracked_marks));
             if has_tracked_revision(el) { validate_revision_paragraph(el, &projected, imp, part)?; }
             return Ok(());
         }
-        if el.name == "w:tbl" && has_tracked_revision(el) && (table_is_callout(el) || table_is_borderless_grid(el)) {
-            return Err(revision_unsupported(part, "tracked text is inside a table converted to a callout or column grid"));
-        }
         if el.name == "w:tbl" && has_tracked_revision(el) && imp.table_style_has_paragraph_properties(el) {
             return Err(revision_unsupported(part, "tracked table history inherits table-style paragraph properties outside the modeled snapshot"));
         }
-        validate_paragraph_mark_endpoints(el, part)?;
         for child in el.children.iter().filter_map(Node::el) { walk(child, imp, projected_texts, part)?; }
         if el.name == "w:tc" && has_tracked_revision(el) {
-            if el.el("w:tcPr").and_then(|props| props.el("w:vMerge")).is_some_and(|merge| merge.attr("w:val") != Some("restart")) {
+            if has_tracked_text_revision(el, false) && el.el("w:tcPr").and_then(|props| props.el("w:vMerge")).is_some_and(|merge| merge.attr("w:val") != Some("restart")) {
                 return Err(revision_unsupported(part, "tracked text in a covered vertical-merge cell is discarded"));
             }
             let items: Vec<_> = el.children.iter().filter_map(Node::el).filter(|child| matches!(child.name.as_str(), "w:p" | "w:tbl")).collect();
@@ -1498,7 +1475,6 @@ fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> 
     }
     let mut projected_texts = FxHashMap::default();
     if let Some(body) = document.iter().find_map(Node::el).and_then(|root| root.el("w:body")) {
-        validate_paragraph_mark_endpoints(body, part)?;
         for child in body.children.iter().filter_map(Node::el) { walk(child, imp, &mut projected_texts, part)?; }
     }
     Ok(())
@@ -1564,7 +1540,10 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         open_bookmarks: vec![],
         rubies: 0,
         cur_track: None,
-        seen_nums: FxHashMap::default(),
+        last_end: None,
+        list_counts: FxHashMap::default(),
+        list_numbers: FxHashMap::default(),
+        list_ids: FxHashMap::default(),
         counters: FxHashMap::default(),
         counters_seen: FxHashMap::default(),
         warnings: vec![],
@@ -1585,7 +1564,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
             let mut block = Block::new(BlockKind::Text, paragraph.text.clone());
             block.align = paragraph.align; block.bg = paragraph.bg.clone(); block.para = paragraph.para;
             block.paragraph_format_revision = paragraph.paragraph_format_revision.clone(); block.paragraph_mark = paragraph.paragraph_mark.clone();
-            if marker.is_some() && (!matches!(classify(&semantic_imp, &paragraph), K::Text) || !paragraph.images.is_empty() || !paragraph.textboxes.is_empty() || !paragraph.charts.is_empty() || paragraph.page_break || !crate::move_revision::plain(&block)) {
+            if marker.is_some() && (!matches!(classify(&semantic_imp, &paragraph), K::Text) || !paragraph.images.is_empty() || !paragraph.textboxes.is_empty() || !paragraph.charts.is_empty() || !paragraph.page_breaks.is_empty() || !crate::move_revision::plain(&block)) {
                 return Err(revision_unsupported(&main, "move paragraph is not represented losslessly as plain text"));
             }
             block.move_revision = marker; projected.blocks.push(block);
@@ -1599,7 +1578,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     for (name, b) in &z.parts {
         if let Some(stripped) = name.strip_prefix(dir.as_str()) {
             let content_type=z.content_type(name).unwrap_or("application/octet-stream").to_string();
-            media.insert(stripped.to_string(), (b.clone(),content_type));
+            media.insert(stripped.to_string(), (b.to_vec(),content_type));
         }
     }
     let mut imp = Imp {
@@ -1625,7 +1604,10 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         open_bookmarks: vec![],
         rubies: 0,
         cur_track: None,
-        seen_nums: FxHashMap::default(),
+        last_end: None,
+        list_counts: FxHashMap::default(),
+        list_numbers: FxHashMap::default(),
+        list_ids: FxHashMap::default(),
         counters: FxHashMap::default(),
         counters_seen: FxHashMap::default(),
         warnings: vec![],
@@ -1711,7 +1693,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     items.push(Item::Section { raw: serialize_el(&current), setup: page.clone(), source_hf_refs, revision });
                 }
             }
-            "w:tbl" => items.push(Item::Table(imp.table(el))),
+            "w:tbl" => items.push(Item::Table(imp.columns(el).unwrap_or_else(|| imp.table(el)))),
             "w:sdt" => {
                 if el.find("w:docPartGallery").is_some_and(|g| g.val() == "Table of Contents") {
                     // 目录: its title stays text, the generated lines become one block.
@@ -1728,7 +1710,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                         let Node::El(e) = n else { continue };
                         match e.name.as_str() {
                             "w:p" => items.push(Item::Para(imp.para(e))),
-                            "w:tbl" => items.push(Item::Table(imp.table(e))),
+                            "w:tbl" => items.push(Item::Table(imp.columns(e).unwrap_or_else(|| imp.table(e)))),
                             _ => {}
                         }
                     }
@@ -2689,15 +2671,28 @@ struct Lvl {
     start: u32,
 }
 
+impl Lvl {
+    /// Numbered, or with bullets.
+    fn ordered(&self) -> bool { self.fmt != "bullet" && !self.text.chars().all(|c| "•◦▪●○■-–".contains(c)) }
+}
+
 /// What numbering.xml gives us about one numId.
 #[derive(Default)]
 struct Numbering {
-    /// Ordered (numbered) vs bullets — the flat `Ordered`/`Bullet` decision.
-    ordered: bool,
     /// ilvl → level definition (fmt/lvlText/start after overrides).
     lvls: FxHashMap<u32, Lvl>,
     /// ilvl → explicit start (kept for the Ordered seq path).
     starts: FxHashMap<u32, u32>,
+    /// Its abstractNum, which the lists that go on from each other share.
+    of: u32,
+}
+
+impl Numbering {
+    /// Whether the items of a level are numbered: a list can have numbers at one and bullets at
+    /// another. A level it says nothing about is like the others.
+    fn ordered(&self, ilvl: u32) -> bool {
+        self.lvls.get(&ilvl).map_or_else(|| self.lvls.values().all(Lvl::ordered), Lvl::ordered)
+    }
 }
 
 fn numbering(xml: &str) -> (FxHashMap<u32, Numbering>, FxHashMap<String, (u32, u32)>) {
@@ -2728,7 +2723,6 @@ fn numbering(xml: &str) -> (FxHashMap<u32, Numbering>, FxHashMap<String, (u32, u
     for n in root.els("w:num") {
         let (Some(id), Some(abs_id)) = (n.attr("w:numId").and_then(|v| v.parse::<u32>().ok()), n.el("w:abstractNumId").and_then(|e| e.val().parse::<u32>().ok())) else { continue };
         let Some((lvls, pstyles)) = abs.get(&abs_id) else { continue };
-        let ordered = lvls.values().all(|l| l.fmt != "bullet" && !l.text.chars().all(|c| "•◦▪●○■-–".contains(c)));
         let mut starts: FxHashMap<u32, u32> = lvls.iter().map(|(i, l)| (*i, l.start)).collect();
         for o in n.els("w:lvlOverride") {
             let ilvl: u32 = o.attr("w:ilvl").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2740,7 +2734,7 @@ fn numbering(xml: &str) -> (FxHashMap<u32, Numbering>, FxHashMap<String, (u32, u
         for (ps, il) in pstyles {
             style_link.insert(ps.clone(), (id, *il));
         }
-        out.insert(id, Numbering { ordered, lvls, starts });
+        out.insert(id, Numbering { lvls, starts, of: abs_id });
     }
     (out, style_link)
 }
@@ -3002,6 +2996,8 @@ struct Para {
     style: Option<String>,
     /// (numId, ilvl) for list items.
     num: Option<(u32, u32)>,
+    /// The number a numbered item shows, and whether it is the first of its numId.
+    number: Option<(u32, bool)>,
     /// `w:outlineLvl` on the paragraph itself (heading level - 1).
     outline: Option<u8>,
     align: Align,
@@ -3009,6 +3005,8 @@ struct Para {
     para: crate::model::Paragraph,
     paragraph_format_revision: Option<crate::model::ParagraphFormatRevision>,
     paragraph_mark: Option<crate::model::Tracked>,
+    /// The revision of the end of the paragraph before it.
+    after: Option<Tracked>,
     /// A paragraph border-bottom (our Divider export).
     divider: bool,
     /// `w:keepNext`: on a picture paragraph, the caption below belongs to it.
@@ -3017,7 +3015,7 @@ struct Para {
     /// `seq_auto` must not regenerate them.
     baked: bool,
     /// Contains a page break run.
-    page_break: bool,
+    page_breaks: Vec<Option<Tracked>>,
     /// Runs carried an image (drawing); emitted as its own block.
     images: Vec<ImageSpec>,
     section_break: bool,
@@ -3031,7 +3029,7 @@ struct Para {
 
 impl Default for Para {
     fn default() -> Self {
-        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, keep_next: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![], charts: vec![], ext: None }
+        Para { move_revision: None, after: None, text: RichText::default(), style: None, num: None, number: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, keep_next: false, baked: false, page_breaks: vec![], images: vec![], section_break: false, textboxes: vec![], charts: vec![], ext: None }
     }
 }
 
@@ -3119,6 +3117,29 @@ fn paragraph_styles(xml: &str, customs: bool) -> Vec<crate::model::StyleDef> {
     }).collect()
 }
 
+impl Para {
+    fn revised(&self) -> bool {
+        self.paragraph_mark.is_some() || self.paragraph_format_revision.is_some() || self.text.runs.iter().any(|r| r.marks.tracked.is_some() || r.marks.format_revision.is_some())
+    }
+
+    /// Whether the first `cut` bytes, which the model has otherwise, can go: no revision is
+    /// lost, as they have none or came (or go) with an end that makes this a paragraph.
+    fn revision_spares(&self, cut: usize) -> bool {
+        let cut = || self.text.spans().filter(|(r, _)| r.start < cut).map(|(_, m)| m);
+        if cut().all(|m| m.tracked.is_none() && m.format_revision.is_none()) { return true }
+        let with = |end: &Tracked| cut().all(|m| m.format_revision.is_none() && m.tracked.as_ref().is_some_and(|t| crate::editor::revise::same_change(t, end)));
+        let whole = |end: &Tracked| self.text.runs.iter().all(|r| r.marks.tracked.as_ref().is_some_and(|t| t.kind == end.kind));
+        self.after.as_ref().is_some_and(with) || self.paragraph_mark.as_ref().is_some_and(|end| with(end) && whole(end))
+    }
+
+    /// As a caption it has no revision apart from that of the `picture`.
+    fn goes_with(&self, picture: &Block) -> bool {
+        let Some(mark) = &picture.paragraph_mark else { return !self.revised() };
+        let same = |t: &Option<Tracked>| t.as_ref().is_some_and(|t| crate::editor::revise::same_change(t, mark));
+        same(&self.paragraph_mark) && self.paragraph_format_revision.is_none() && self.text.runs.iter().all(|r| same(&r.marks.tracked) && r.marks.format_revision.is_none())
+    }
+}
+
 struct ImageSpec {
     /// rId target (`media/…`) or an external URL.
     src: String,
@@ -3128,6 +3149,8 @@ struct ImageSpec {
     crop: Option<[f32; 4]>,
     /// `wp:anchor`'s wrap mode; None = `wp:inline` (嵌入型).
     wrap: Option<crate::model::ImageWrap>,
+    /// The w:ins / w:del its run is in.
+    tracked: Option<Tracked>,
 }
 
 enum Item {
@@ -3145,8 +3168,8 @@ enum Seg {
     /// 文本框/形状 (task-35): `wps:wsp`/`v:shape` with `w:txbxContent`.
     TBox(crate::model::TextBox, RichText),
     Chart(crate::model::ChartBlock),
-    /// A `w:br w:type="page"` inside the paragraph.
-    PageBreak,
+    /// A `w:br w:type="page"` inside the paragraph, and the revision it is.
+    PageBreak(Option<Tracked>),
 }
 
 struct Imp<'a> {
@@ -3186,8 +3209,14 @@ struct Imp<'a> {
     rubies: u32,
     /// The enclosing w:ins/w:del for runs being walked (task-30).
     cur_track: Option<crate::model::Tracked>,
-    /// numIds already given `seq`: continuation items get `seq: None`.
-    seen_nums: FxHashMap<u32, ()>,
+    /// The revision of the end of the last paragraph read.
+    last_end: Option<Tracked>,
+    /// The last number shown at each level of the numIds met so far.
+    list_counts: FxHashMap<u32, [Option<u32>; 9]>,
+    /// The number of each list item made.
+    list_numbers: FxHashMap<BlockId, u32>,
+    /// The abstractNum of each list item.
+    list_ids: FxHashMap<BlockId, u32>,
     /// Multilevel counter state: numId → [counters; 9] and which are live.
     counters: FxHashMap<u32, [u32; 9]>,
     counters_seen: FxHashMap<u32, [bool; 9]>,
@@ -3250,7 +3279,7 @@ impl Imp<'_> {
     }
 
     fn para(&mut self, p: &El) -> Para {
-        let mut out = Para::default();
+        let mut out = Para { after: self.last_end.take(), ..Default::default() };
         // Bookmarks are modelled per paragraph.
         self.open_bookmarks.clear();
         if let Some(spacing) = self.inherited_line_spacing(p.el("w:pPr").and_then(|p| p.el("w:pStyle")).map(|s| s.val())) {
@@ -3338,7 +3367,7 @@ impl Imp<'_> {
                 Seg::Img(i) => out.images.push(i),
                 Seg::TBox(tb, mut body) => { forget_regular(&mut body); out.textboxes.push((tb, body)) }
                 Seg::Chart(c) => out.charts.push(c),
-                Seg::PageBreak => out.page_break = true,
+                Seg::PageBreak(t) => if out.page_breaks.last() != Some(&t) { out.page_breaks.push(t); },
             }
         }
         // 独立成行: an equation alone in its paragraph stands where `m:jc` says, else in the middle.
@@ -3356,7 +3385,26 @@ impl Imp<'_> {
             out.num = None;
             out.baked = true;
         }
+        // Counted here, where paragraphs come in the order of the document: those in a table are
+        // made into blocks before the ones around it.
+        out.number = out.num.and_then(|(num, ilvl)| self.count_item(num, ilvl));
+        self.last_end = out.paragraph_mark.clone();
         out
+    }
+
+    /// Word counts a numId on over whatever stands between its items, each level from its start
+    /// again after an item of one above it.
+    fn count_item(&mut self, num: u32, ilvl: u32) -> Option<(u32, bool)> {
+        let n = self.numbering.get(&num)?;
+        let (ordered, start) = (n.ordered(ilvl), n.starts.get(&ilvl).copied().unwrap_or(1));
+        let first = !self.list_counts.contains_key(&num);
+        let counts = self.list_counts.entry(num).or_default();
+        let level = (ilvl as usize).min(8);
+        if !ordered { counts[level..].fill(None); return None }
+        let number = counts[level].map_or(start, |n| n.saturating_add(1));
+        counts[level] = Some(number);
+        counts[level + 1..].fill(None);
+        Some((number, first))
     }
 
     /// `<footnote id="…">w:p…</footnote>` (what `notes()` stored) → the
@@ -3588,7 +3636,7 @@ impl Imp<'_> {
                 "w:tab" => out.push(Seg::T("\t".into(), m.clone())),
                 "w:br" => {
                     if c.attr("w:type") == Some("page") {
-                        out.push(Seg::PageBreak);
+                        out.push(Seg::PageBreak(m.tracked.clone()));
                     } else {
                         out.push(Seg::T("\n".into(), m.clone()));
                     }
@@ -3605,10 +3653,11 @@ impl Imp<'_> {
                         out.push(Seg::TBox(tb.0, tb.1));
                     } else if let Some(chart) = self.chart_of(c) {
                         out.push(Seg::Chart(chart));
-                    } else if let Some(img) = (if c.name=="w:drawing" { Some(c) } else { c.find("w:drawing") })
+                    } else if let Some(mut img) = (if c.name=="w:drawing" { Some(c) } else { c.find("w:drawing") })
                         .and_then(|d| self.drawing(d))
                         .or_else(|| (if c.name=="w:pict" { Some(c) } else { c.find("w:pict") }).and_then(|p| self.pict(p)))
                     {
+                        img.tracked = self.cur_track.clone();
                         out.push(Seg::Img(img));
                     }
                 }
@@ -3686,7 +3735,7 @@ impl Imp<'_> {
                 Square // wrapSquare + Word's "square" default.
             }
         });
-        Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop, wrap })
+        Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop, wrap, tracked: None })
     }
 
     /// 文本框/形状 (task-35): a w:drawing/w:pict containing w:txbxContent.
@@ -3824,7 +3873,7 @@ impl Imp<'_> {
         let data = p.find("v:imagedata")?;
         let rid = data.attr("r:id")?;
         let (target, external) = self.rels.get(rid).cloned().unwrap_or_else(|| (rid.to_string(), false));
-        Some(ImageSpec { src: target, external, cx: 0, cy: 0, crop: None, wrap: None })
+        Some(ImageSpec { src: target, external, cx: 0, cy: 0, crop: None, wrap: None, tracked: None })
     }
 
     /// An image run → its block; library-local media is written to assets.
@@ -3864,10 +3913,21 @@ impl Imp<'_> {
             RichText::default(),
         );
         b.align = align;
+        b.paragraph_mark = i.tracked;
         b
     }
 
     // ---------- table ----------
+
+    /// Our 分栏 export. They stand on their own: what is in a cell stays a table.
+    fn columns(&mut self, t: &El) -> Option<Block> {
+        if !self.opts.columns || !table_is_columns(t) { return None }
+        let widths: Vec<f32> = t.el("w:tblGrid")?.els("w:gridCol").map(|c| int(c.attr("w:w")).max(1) as f32).collect();
+        let total: f32 = widths.iter().sum();
+        let cells = t.el("w:tr")?.els("w:tc").zip(widths);
+        let columns = cells.map(|(tc, w)| Block::new(BlockKind::Column { ratio: w / total }, RichText::default()).with_children(self.cell_blocks(tc))).collect();
+        Some(Block::new(BlockKind::Grid, RichText::default()).with_children(columns))
+    }
 
     fn table(&mut self, t: &El) -> Block {
         let column = column_import::read(t).expect("column revision preflight");
@@ -3887,18 +3947,6 @@ impl Imp<'_> {
             && let Some(b) = self.callout(trs[0])
         {
             return b;
-        }
-        // One borderless row with several columns = our 分栏 export.
-        if !has_row_revisions && trs.len() == 1 && ncols > 1 && borderless {
-            let mut g = Block::new(BlockKind::Grid, RichText::default());
-            let total: f32 = grid.iter().sum();
-            for (i, tc) in trs[0].els("w:tc").enumerate() {
-                let ratio = grid.get(i).copied().unwrap_or(1.) / total.max(1.);
-                let mut col = Block::new(BlockKind::Column { ratio }, RichText::default());
-                col.children = self.cell_blocks(tc);
-                g.children.push(col);
-            }
-            return g;
         }
         // Real table: fill the grid, honouring gridSpan and vMerge.
         let mut rows: Vec<Vec<TableCell>> = vec![];
@@ -3962,10 +4010,10 @@ impl Imp<'_> {
         let look = tbl_pr.and_then(|p| p.el("w:tblStyle")).map(|s| s.val().to_string()).filter(|id| crate::table_style::table_style(id).is_some()).map(|style| {
             let l = tbl_pr.and_then(|p| p.el("w:tblLook"));
             let (first_row, last_row, first_col, banded_rows, banded_cols) = crate::table_style::parse_tbl_look(|n| l.and_then(|l| l.attr(n)).map(str::to_string));
-            if first_row && table.header_rows == 0 && table.rows.len() > 1 { table.header_rows = 1; }
+            if first_row && table.header_rows == 0 && table.rows.len() > 1 && (table.row_revisions[0].is_none() || table.whole_revision().is_some()) { table.header_rows = 1; }
             table.header_col = first_col;
             crate::model::TableLook { style, banded_rows, banded_cols, last_row }
-        });
+        }).or_else(|| table_is_plain(t).then(|| crate::model::TableLook { style: crate::table_style::PLAIN.into(), ..Default::default() }));
         table.repair();
         let mut b = Block::new(BlockKind::Table(table), RichText::default());
         if let Some(look) = look { b.ext_mut(|e| e.table = Some(look)); }
@@ -3981,12 +4029,13 @@ impl Imp<'_> {
         let bg = bg_name(fill).or_else(|| (fill != "auto" && !fill.eq_ignore_ascii_case("FFFFFF")).then(|| ColorName("light-gray".into())))?;
         let mut blocks = self.cell_blocks(tc);
         // First non-empty paragraph may be the lone emoji icon.
-        let icon = blocks.iter().position(|b| !b.text.text.trim().is_empty()).filter(|&i| is_emoji_line(&blocks[i].text.text));
+        let revised = |b: &Block| b.paragraph_mark.is_some() || b.paragraph_format_revision.is_some() || b.text.runs.iter().any(|r| r.marks.tracked.is_some() || r.marks.format_revision.is_some());
+        let icon = blocks.iter().position(|b| revised(b) || !b.text.text.trim().is_empty()).filter(|&i| !revised(&blocks[i]) && is_emoji_line(&blocks[i].text.text));
         let emoji = icon.map(|i| blocks[i].text.text.trim().to_string()).unwrap_or_else(|| "💡".into());
         if let Some(i) = icon {
             blocks.remove(i);
         }
-        while blocks.first().is_some_and(|b| b.text.text.trim().is_empty() && b.children.is_empty() && matches!(b.kind, BlockKind::Text)) {
+        while blocks.first().is_some_and(|b| !revised(b) && b.text.text.trim().is_empty() && b.children.is_empty() && matches!(b.kind, BlockKind::Text)) {
             blocks.remove(0);
         }
         let mut b = Block::new(BlockKind::Callout { emoji, bg: Some(bg), border: None, text_color: None }, RichText::default());
@@ -4205,7 +4254,7 @@ impl Imp<'_> {
                                 crop: image.crop,
                             });
                         }
-                        Seg::TBox(..) | Seg::Chart(_) | Seg::PageBreak => {}
+                        Seg::TBox(..) | Seg::Chart(_) | Seg::PageBreak(_) => {}
                     }
                 }
             }
@@ -4270,6 +4319,21 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
             doc.blocks.push(q);
         }
     }
+    /// Where a paragraph goes: in the running quote if it is a quote's too.
+    fn place<'a>(doc: &'a mut Document, quote: &'a mut Option<Block>, quoted: bool) -> &'a mut Vec<Block> {
+        if quoted {
+            // What is new in a quote doesn't divide it.
+            let new = doc.blocks.iter().rev().take_while(|b| new_end(b)).count();
+            if quote.is_none() && new > 0 && let Some(BlockKind::Quote) = doc.blocks.iter().rev().nth(new).map(|b| &b.kind) {
+                let new = doc.blocks.split_off(doc.blocks.len() - new);
+                *quote = doc.blocks.pop();
+                if let Some(q) = quote { q.children.extend(new); }
+            }
+            return &mut quote.get_or_insert_with(|| Block::new(BlockKind::Quote, RichText::default())).children;
+        }
+        flush_quote(doc, quote);
+        &mut doc.blocks
+    }
     fn paragraph_properties(block: &mut Block, align: Align, bg: &Option<ColorName>, para: &crate::model::Paragraph,
         revision: &Option<crate::model::ParagraphFormatRevision>, mark: &Option<crate::model::Tracked>) {
         block.align = align;
@@ -4315,16 +4379,20 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                     }
                     K::Title => {
                         flush_quote(&mut doc, &mut quote);
-                        if doc.title.text.trim().is_empty() {
+                        // The end of the title is no revision: one that is new, or deleted, is a heading.
+                        if doc.title.text.trim().is_empty() && p.paragraph_mark.is_none() {
                             doc.title = p.text;
                         } else {
-                            doc.blocks.push(Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p.text));
+                            let mut b = Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p.text);
+                            b.paragraph_mark = p.paragraph_mark;
+                            doc.blocks.push(b);
                         }
                     }
                     // 题注 numbered by a SEQ field (ours, or Word's 插入题注
                     // away from a picture) stays a paragraph with its field.
-                    K::Caption if p.text.spans().any(|(_, m)| m.ext.as_deref().and_then(|e| e.field.as_deref()).is_some_and(|f| f.to_uppercase().starts_with("SEQ")))
-                        && !(image_keeps_caption && doc.blocks.last().is_some_and(|b| matches!(&b.kind, BlockKind::Image { caption: None, .. }))) => {
+                    // So does one with revisions, unless it came, or goes, with the picture.
+                    K::Caption if (p.revised() || p.text.spans().any(|(_, m)| m.ext.as_deref().and_then(|e| e.field.as_deref()).is_some_and(|f| f.to_uppercase().starts_with("SEQ"))))
+                        && !(image_keeps_caption && doc.blocks.last().is_some_and(|b| matches!(&b.kind, BlockKind::Image { caption: None, .. }) && p.goes_with(b))) => {
                         flush_quote(&mut doc, &mut quote);
                         if let Some(c) = caption.take() { doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c))); }
                         let mut b = Block::new(BlockKind::Text, p.text);
@@ -4345,7 +4413,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                             _ => false,
                         };
                         if !introduces_next
-                            && let Some(b) = doc.blocks.last_mut()
+                            && let Some(b) = doc.blocks.last_mut().filter(|b| p.goes_with(b))
                             && let BlockKind::Image { caption: slot, .. } = &mut b.kind
                             && slot.is_none()
                         {
@@ -4356,7 +4424,8 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                     }
                     K::Heading(level) => {
                         flush_quote(&mut doc, &mut quote);
-                        let seq_auto = !p.baked && number_prefix_end(&p.text.text) > 0;
+                        let cut = number_prefix_end(&p.text.text);
+                        let seq_auto = !p.baked && cut > 0 && p.revision_spares(cut);
                         let text = if seq_auto { strip_number(p.text) } else { p.text };
                         let mut b = Block::new(BlockKind::Heading { level, seq_auto }, text);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
@@ -4376,22 +4445,23 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         }
                     }
                     K::Quote => {
-                        let q = quote.get_or_insert_with(|| Block::new(BlockKind::Quote, RichText::default()));
                         let mut b = Block::new(BlockKind::Text, p.text);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         b.ext = p.ext.clone();
-                        q.children.push(b);
+                        place(&mut doc, &mut quote, true).push(b);
                     }
                     K::List => {
-                        flush_quote(&mut doc, &mut quote);
-                        let mut b = list_block(imp, &p);
+                        let depth = p.num.map(|(_, ilvl)| ilvl as usize).unwrap_or(0);
+                        let of = p.num.map(|(num, _)| imp.numbering.get(&num).map_or(num, |n| n.of));
+                        let list = sink(place(&mut doc, &mut quote, quoted(imp, &p)), depth, |b| of.is_some() && imp.list_ids.get(&b.id).copied() == of);
+                        let mut b = list_block(imp, &p, list.last());
+                        if let Some(of) = of { imp.list_ids.insert(b.id, of); }
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         b.ext = p.ext.clone();
-                        let depth = p.num.map(|(_, ilvl)| ilvl as usize).unwrap_or(0);
-                        sink(&mut doc.blocks, depth).push(b);
+                        list.push(b);
                     }
                     K::Todo(done) => {
-                        flush_quote(&mut doc, &mut quote);
+                        let quoted = quoted(imp, &p);
                         let mut text = {
                             let cut = marker_end(&p.text.text);
                             strip_prefix(p.text, cut)
@@ -4409,18 +4479,22 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         let mut b = Block::new(BlockKind::Todo { done }, text);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         b.ext = p.ext.clone();
-                        doc.blocks.push(b);
+                        place(&mut doc, &mut quote, quoted).push(b);
                     }
                     K::Divider => {
                         flush_quote(&mut doc, &mut quote);
-                        doc.blocks.push(Block::new(BlockKind::Divider, RichText::default()));
+                        let mut b = Block::new(BlockKind::Divider, RichText::default());
+                        b.paragraph_mark = p.paragraph_mark.clone();
+                        doc.blocks.push(b);
                     }
                     K::Text => {
                         flush_quote(&mut doc, &mut quote);
                         if let Some(c) = caption.take() {
                             doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c)));
                         }
-                        if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && p.charts.is_empty() && !p.page_break && !p.section_break) {
+                        // A new picture (or 分页符) with the end of its paragraph is only that.
+                        let picture = p.text.is_empty() && !(p.images.is_empty() && p.page_breaks.is_empty());
+                        if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() && !picture || (p.images.is_empty() && p.textboxes.is_empty() && p.charts.is_empty() && p.page_breaks.is_empty() && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
                             paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         b.ext = p.ext.clone();
@@ -4444,9 +4518,11 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                     flush_quote(&mut doc, &mut quote);
                     doc.blocks.push(Block::new(BlockKind::Chart(Box::new(c)), RichText::default()));
                 }
-                if p.page_break {
+                for tracked in p.page_breaks {
                     flush_quote(&mut doc, &mut quote);
-                    doc.blocks.push(Block::new(BlockKind::PageBreak, RichText::default()));
+                    let mut b = Block::new(BlockKind::PageBreak, RichText::default());
+                    b.paragraph_mark = tracked;
+                    doc.blocks.push(b);
                 }
             }
         }
@@ -4497,8 +4573,10 @@ fn classify(imp: &Imp, p: &Para) -> K {
     if id == "code" || name == "code" {
         return K::Code;
     }
-    if name.contains("quote") || id.contains("quote") {
-        return K::Quote;
+    // ☑/☐ as written by our export.
+    let todo = [("☑", true), ("☐", false)].into_iter().find(|(mark, _)| p.text.text.trim_start().starts_with(mark) && p.revision_spares(marker_end(&p.text.text))).map(|(_, done)| K::Todo(done));
+    if quoted(imp, p) {
+        return todo.unwrap_or(K::Quote);
     }
     if id == "caption" || name == "caption" || name == "题注" {
         return K::Caption;
@@ -4506,18 +4584,16 @@ fn classify(imp: &Imp, p: &Para) -> K {
     if let Some(l) = level {
         return K::Heading(l);
     }
-    if p.divider && p.text.text.trim().is_empty() {
+    if p.divider && p.text.text.trim().is_empty() && !p.text.runs.iter().any(|r| r.marks.tracked.is_some()) {
         return K::Divider;
     }
-    // ☑/☐ as written by our export.
-    let t = p.text.text.trim_start();
-    if t.starts_with("☑") {
-        return K::Todo(true);
-    }
-    if t.starts_with("☐") {
-        return K::Todo(false);
-    }
-    K::Text
+    todo.unwrap_or(K::Text)
+}
+
+/// Whether it has one of Word's quote styles.
+fn quoted(imp: &Imp, p: &Para) -> bool {
+    let style = p.style.as_deref().unwrap_or_default();
+    style.to_lowercase().contains("quote") || imp.styles.get(style).is_some_and(|s| s.name.contains("quote"))
 }
 
 fn is_toc_style(id: &str, name: &str) -> bool {
@@ -4529,29 +4605,52 @@ fn is_toc_style(id: &str, name: &str) -> bool {
 /// A generated line of a 目录.
 fn is_toc_line(imp: &Imp, p: &Para) -> bool { matches!(classify(imp, p), K::Skip) }
 
-fn list_block(imp: &mut Imp, p: &Para) -> Block {
-    match p.num {
-        Some((num, ilvl)) => {
-            let n = imp.numbering.get(&num);
-            let ordered = n.is_some_and(|n| n.ordered);
-            if ordered {
-                // First item of a numId keeps its explicit start; the rest continue.
-                let seq = if imp.seen_nums.insert(num, ()).is_none() { Some(n.and_then(|n| n.starts.get(&ilvl)).copied().unwrap_or(1)) } else { None };
-                Block::new(BlockKind::Ordered { seq }, p.text.clone())
-            } else {
-                Block::new(BlockKind::Bullet, p.text.clone())
-            }
+/// A list item that comes after `prev` among its siblings.
+fn list_block(imp: &mut Imp, p: &Para, prev: Option<&Block>) -> Block {
+    match (p.num, p.number) {
+        // The model counts from one item to the next only: the first one, and one that goes on
+        // after something else, say their number.
+        (_, Some((number, first))) => {
+            let next = prev.and_then(|b| imp.list_numbers.get(&b.id)).map_or(1, |n| n.saturating_add(1));
+            let b = Block::new(BlockKind::Ordered { seq: (first || number != next).then_some(number) }, p.text.clone());
+            imp.list_numbers.insert(b.id, number);
+            b
         }
-        None => Block::new(BlockKind::Text, p.text.clone()),
+        (Some(_), None) => Block::new(BlockKind::Bullet, p.text.clone()),
+        (None, None) => Block::new(BlockKind::Text, p.text.clone()),
     }
 }
 
-/// Insert target for a list item at `depth`: the last list block's children.
-fn sink(blocks: &mut Vec<Block>, depth: usize) -> &mut Vec<Block> {
-    if depth == 0 || !blocks.last().is_some_and(|b| b.kind.is_list()) {
-        return blocks;
+/// Whether `b` is no paragraph (or table) of its own with its insertion rejected.
+fn new_end(b: &Block) -> bool {
+    let new = |t: Option<&Tracked>| t.is_some_and(|t| t.kind == TrackKind::Ins);
+    match &b.kind {
+        BlockKind::Table(t) => new(t.whole_revision()),
+        _ => new(b.paragraph_mark.as_ref()) && b.children.iter().all(new_end),
     }
-    sink(&mut blocks.last_mut().unwrap().children, depth - 1)
+}
+
+/// Insert target for a list item at `depth`: the last list block's children. Paragraphs
+/// between it and an item of the `same` list belong to that item, or it would have nothing to be in.
+/// So does whatever is new there: without it the list is as it was.
+pub(crate) fn sink(blocks: &mut Vec<Block>, depth: usize, same: impl Fn(&Block) -> bool) -> &mut Vec<Block> {
+    fn end(blocks: &mut Vec<Block>, depth: usize) -> &mut Vec<Block> {
+        if depth == 0 || !blocks.last().is_some_and(|b| b.kind.is_list()) { return blocks }
+        end(&mut blocks.last_mut().unwrap().children, depth - 1)
+    }
+    if depth == 0 { return blocks }
+    let between = |b: &&Block| matches!(b.kind, BlockKind::Text | BlockKind::Code { .. } | BlockKind::Image { .. } | BlockKind::Table(_))
+        || !matches!(b.kind, BlockKind::Bullet | BlockKind::Ordered { .. }) && new_end(b);
+    let n = blocks.iter().rev().take_while(between).count();
+    let goes_on = n > 0 && n < blocks.len() && {
+        let (before, rest) = blocks.split_at(blocks.len() - n);
+        let items = || std::iter::successors(before.last(), |b| b.children.last()).take_while(|b| b.kind.is_list());
+        items().any(same) || items().count() >= depth && rest.iter().all(new_end)
+    };
+    let rest = if goes_on { blocks.split_off(blocks.len() - n) } else { vec![] };
+    let list = end(blocks, depth);
+    list.extend(rest);
+    list
 }
 
 /// Byte boundary shared by the heading importer and revision preflight.
@@ -5376,8 +5475,16 @@ mod revision_import_preflight_tests {
         let baseline = revision_row("", "baseline");
         let ins = "<w:ins w:id=\"42\"/>";
         let marked = revision_row(ins, "inserted");
+        // All of a table can be new, wherever it is and whatever is merged in it.
+        for body in [revision_table(&marked), revision_table(&marked.replace("<w:tc>", "<w:tc><w:tcPr><w:gridSpan w:val=\"1\"/><w:vMerge w:val=\"restart\"/></w:tcPr>").replace("<w:ins w:id=\"42\"/>", "<w:tblHeader/><w:ins w:id=\"42\"/>")),
+            revision_table(&revision_row("", "x")).replace("<w:p>", &format!("{}<w:p>", revision_table(&format!("{marked}{marked}"))))]
+        {
+            let doc = import(&raw_docx(&wml(&body)), &ImportOptions::default()).unwrap_or_else(|e| panic!("{e}: {body}")).doc;
+            let BlockKind::Table(t) = &doc.blocks[0].kind else { panic!("{body}") };
+            let t = if let BlockKind::Table(inner) = &t.rows[0][0].blocks[0].kind { inner } else { t };
+            assert!(t.whole_revision().is_some_and(|mark| mark.id == "42") && t.row_revision_shape_valid(), "{body}");
+        }
         let mut bad = vec![
-            revision_table(&marked),
             revision_table(&format!("{baseline}{}", revision_row("<w:ins/><w:del/>", "duplicate"))),
             revision_table(&format!("{baseline}{}", revision_row("<w:ins><w:r/></w:ins>", "nonempty"))),
             revision_table(&format!("{baseline}{}", revision_row("<w:tblHeader/><w:ins/>", "header"))),
@@ -5741,7 +5848,7 @@ mod revision_import_preflight_tests {
         let bytes = revision_test_package_with_image(&related_docx("word/document.xml", main, &[]));
         let library_root = std::env::temp_dir().join(format!("pureoffice-field-revision-rejected-{case}-{}", uuid::Uuid::new_v4()));
         assert!(!library_root.exists());
-        let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) });
+        let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root), ..Default::default() });
         let diagnostic = result.as_ref().err().map(ToString::to_string).unwrap_or_else(|| "import succeeded".into());
         let created_library = library_root.exists();
         if created_library { std::fs::remove_dir_all(&library_root).unwrap(); }
@@ -6545,18 +6652,37 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
-    fn paragraph_mark_requires_a_compatible_following_paragraph() {
-        let marker = r#"<w:pPr><w:rPr><w:ins w:id="1"/></w:rPr></w:pPr>"#;
-        let terminal = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p>"#);
-        assert_unsupported(&wml(&terminal));
-        let incompatible = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>right</w:t></w:r></w:p>"#);
-        assert_unsupported(&wml(&incompatible));
-        let styled = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>right</w:t></w:r></w:p>"#);
-        assert_unsupported(&wml(&styled));
-        let cell = format!(r#"<w:tbl><w:tr><w:tc><w:p>{marker}<w:r><w:t>terminal</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
-        assert_unsupported(&wml(&cell));
-        let compatible = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p><w:p><w:r><w:t>right</w:t></w:r></w:p>"#);
-        assert!(super::import(&raw_docx(&wml(&compatible)), &ImportOptions::default()).is_ok());
+    fn a_paragraph_mark_is_kept_whatever_follows_and_rejected_as_in_word() {
+        use crate::docxml::serialize;
+        let marker = r#"<w:pPr><w:rPr><w:rFonts w:hint="eastAsia"/><w:ins w:id="1" w:author="a" w:date="2026-01-01T00:00:00Z"/><w:lang w:val="en-US"/></w:rPr></w:pPr>"#;
+        let p = |props: &str, text: &str| format!(r#"<w:p>{props}<w:r><w:t>{text}</w:t></w:r></w:p>"#);
+        let chained = marker.replace(r#"w:id="1""#, r#"w:id="2""#);
+        // (what follows "left", all of it with the mark rejected)
+        for (next, want) in [
+            (String::new(), "<p>left</p>".to_string()),
+            (p("", "right"), "<p>leftright</p>".into()),
+            (p(r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#, "right"), "<p align=\"center\">leftright</p>".into()),
+            (p(r#"<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>"#, "right"), "<h1>leftright</h1>".into()),
+            (p(&chained, "middle") + &p("", "right"), "<p pmark=\"ins\" pmark-id=\"2\" pmark-author=\"a\" pmark-date=\"2026-01-01T00:00:00Z\">leftmiddle</p><p>right</p>".into()),
+        ] {
+            for (before, after) in [("", ""), ("<w:tbl><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid><w:tr><w:tc>", "</w:tc></w:tr></w:tbl>")] {
+                let main = wml(&format!("{before}{}{next}{after}", p(marker, "left")));
+                let doc = super::import(&raw_docx(&main), &ImportOptions::default()).unwrap().doc;
+                let mut c = crate::editor::core::Core::new(doc);
+                assert!(c.review_by_id(crate::editor::core::ReviewKind::ParagraphMark, "1", false), "{main}");
+                let blocks = if let BlockKind::Table(t) = &c.doc.blocks[0].kind { t.rows[0][0].blocks.clone() } else { c.doc.blocks.clone() };
+                let xml: String = serialize(&Document { blocks, ..Default::default() }).split_once("</title>").unwrap().1.lines().map(str::trim_start).collect();
+                assert_eq!(xml, want, "{main}");
+            }
+        }
+        assert_unsupported(&wml(&(p(&marker.replace("<w:lang w:val=\"en-US\"/>", "<w:del w:id=\"3\"/>"), "left") + &p("", "right"))));
+        // A picture that was there can't have a new end.
+        let picture = r#"<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r>"#;
+        assert_unsupported(&wml(&format!("<w:p>{marker}{picture}</w:p><w:p/>")));
+        assert_unsupported(&wml(&format!("<w:p><w:ins w:id=\"3\">{}</w:ins></w:p>", picture.replace("<a:blip r:embed=\"rId1\"/>", ""))));
+        let new = wml(&format!("<w:p>{marker}<w:ins w:id=\"4\">{picture}</w:ins></w:p><w:p/>"));
+        let doc = super::import(&raw_docx(&new), &ImportOptions::default()).unwrap().doc;
+        assert_eq!((doc.blocks.len(), matches!(doc.blocks[0].kind, BlockKind::Image { .. }), doc.blocks[0].paragraph_mark.as_ref().map(|t| t.id.as_str())), (2, true, Some("4")));
     }
 
     #[test]
@@ -6910,12 +7036,12 @@ mod revision_import_preflight_tests {
         let bytes = revision_test_package_with_image(&related_docx("word/document.xml", &wml("<w:p><w:r><w:t>image control</w:t></w:r></w:p>"), &[]));
         let library_root = std::env::temp_dir().join(format!("pureoffice-field-revision-image-control-{}", uuid::Uuid::new_v4()));
         assert!(!library_root.exists());
-        let imported = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) }).unwrap();
+        let imported = super::import(&bytes, &ImportOptions { library_root: Some(&library_root), ..Default::default() }).unwrap();
         let expected = Package::read(&bytes).unwrap().parts.iter().find(|(name, _)| name == "word/media/revision-test.png").unwrap().1.clone();
         assert!(image::load_from_memory(&expected).is_ok());
         let assets: Vec<_> = std::fs::read_dir(library_root.join("assets")).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(assets.len(), 1);
-        assert_eq!(std::fs::read(&assets[0]).unwrap(), expected);
+        assert_eq!(std::fs::read(&assets[0]).unwrap(), *expected);
         assert!(imported.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::Image { .. })));
         std::fs::remove_dir_all(&library_root).unwrap();
     }
@@ -7359,7 +7485,6 @@ mod revision_import_preflight_tests {
             "<w:tab><![CDATA[]]></w:tab>",
             "<w:tab>&#x20;</w:tab>",
             "<w:tab><!--content--></w:tab>",
-            "<w:br w:type=\"page\"/>",
             "<w:br w:type=\"column\"/>",
             "<w:br w:type=\"unknown\"/>",
             "<w:br w:type=\"textWrapping\" w:clear=\"left\"/>",
@@ -7597,7 +7722,13 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
-    fn revisions_over_heading_and_todo_removed_prefixes_are_rejected_before_media() {
+    fn revisions_over_heading_numbers_and_boxes_leave_them_in_the_text() {
+        let opened = |main: &str, prefix: &str| {
+            let doc = super::import(&raw_docx(main), &ImportOptions::default()).unwrap().doc;
+            let b = doc.blocks[0].clone();
+            assert!(b.text.text.starts_with(prefix) && tracked_runs(&b.text).iter().map(|(t, _)| t.as_str()).collect::<String>().starts_with(prefix), "{main}");
+            b.kind.clone()
+        };
         for edit in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
             let (wrapper, text_tag) = match edit {
                 crate::model::TrackKind::Ins => ("ins", "t"),
@@ -7610,7 +7741,7 @@ mod revision_import_preflight_tests {
                     " rest"
                 } else { "Title" };
                 let heading = format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:{wrapper} w:id="81" w:author="A" w:date="2024-01-02">{heading_runs}</w:{wrapper}><w:r><w:t>{heading_suffix}</w:t></w:r></w:p>"#);
-                assert_unsupported(&wml(&heading));
+                assert_eq!(opened(&wml(&heading), "1. "), BlockKind::Heading { level: 2, seq_auto: false });
 
                 for done in [false, true] {
                     let marker = if done { "☑" } else { "☐" };
@@ -7620,21 +7751,21 @@ mod revision_import_preflight_tests {
                         " rest"
                     } else { "task" };
                     let todo = format!(r#"<w:p><w:{wrapper} w:id="82" w:author="A" w:date="2024-01-02">{todo_runs}</w:{wrapper}><w:r><w:t>{todo_suffix}</w:t></w:r></w:p>"#);
-                    assert_unsupported(&wml(&todo));
+                    assert_eq!(opened(&wml(&todo), &format!("  {marker} ")), BlockKind::Text);
                 }
             }
         }
 
         let base = revision_test_package_with_image(&export(&Document::default(), &Options::default()).bytes);
         let invalid = revision_test_rewrite_main(&base, |xml| {
-            let heading = r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:ins w:id="91"><w:r><w:t>1. </w:t></w:r></w:ins><w:r><w:t>image-adjacent</w:t></w:r></w:p>"#;
+            let heading = r#"<w:p><w:pPr><w:pStyle w:val="Code"/></w:pPr><w:ins w:id="91"><w:r><w:t>1. </w:t></w:r></w:ins><w:r><w:t>image-adjacent</w:t></w:r></w:p>"#;
             *xml = xml.replace("</w:body>", &format!("{heading}</w:body>"));
         });
         let library_root = std::env::temp_dir().join(format!("pureoffice-heading-revision-rejected-{}", uuid::Uuid::new_v4()));
         assert!(!library_root.exists());
-        let result = super::import(&invalid, &ImportOptions { library_root: Some(&library_root) });
+        let result = super::import(&invalid, &ImportOptions { library_root: Some(&library_root), ..Default::default() });
         assert!(matches!(result, Err(ImportError::Unsupported(_))));
-        assert!(!library_root.exists(), "prefix rejection wrote extracted media");
+        assert!(!library_root.exists(), "rejection wrote extracted media");
     }
 
     #[test]
@@ -7758,26 +7889,53 @@ mod revision_import_preflight_tests {
 
     #[test]
     fn importer_transformations_cannot_silently_drop_tracked_targets() {
-        for (style_id, name) in [("Title", "Title"), ("TOC1", "TOC 1"), ("Code", "Code"), ("Caption", "Caption"), ("Quote", "Quote")] {
+        for (style_id, name) in [("TOC1", "TOC 1"), ("Code", "Code")] {
             let main = wml(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{style_id}"/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#));
             let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="{style_id}"><w:name w:val="{name}"/></w:style></w:styles>"#);
             let bytes = related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]);
             assert_bytes_unsupported(&bytes);
+        }
+        // The title keeps them in its text; with a new end it is a heading that has that.
+        for mark in ["", r#"<w:rPr><w:ins w:id="2"/></w:rPr>"#] {
+            let main = wml(&format!(r#"<w:p><w:pPr><w:pStyle w:val="Title"/>{mark}</w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p><w:p/>"#));
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style></w:styles>"#);
+            let doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+            assert_eq!(tracked_runs(if mark.is_empty() { &doc.title } else { &doc.blocks[0].text }).len(), 1);
+            assert_eq!(doc.blocks[0].paragraph_mark.is_some(), !mark.is_empty());
+        }
+        for (style_id, quote) in [("Caption", false), ("Quote", true)] {
+            let main = wml(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{style_id}"/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#));
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="{style_id}"><w:name w:val="{style_id}"/></w:style></w:styles>"#);
+            let doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+            let b = if quote { assert_eq!(doc.blocks[0].kind, BlockKind::Quote); &doc.blocks[0].children[0] } else { &doc.blocks[0] };
+            assert_eq!(tracked_runs(&b.text).len(), 1);
         }
         let list = wml(r#"<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#);
         let imported_list = super::import(&raw_docx(&list), &ImportOptions::default()).unwrap();
         assert_eq!(imported_list.doc.blocks[0].kind, BlockKind::Bullet);
         assert_eq!(imported_list.doc.blocks[0].text.text, "x");
         assert_eq!(tracked_runs(&imported_list.doc.blocks[0].text).len(), 1);
+        // A new box in a paragraph that was there is text; one with its paragraph is the paragraph's.
         let todo = wml(r#"<w:p><w:ins w:id="1"><w:r><w:t>☑ done</w:t></w:r></w:ins></w:p>"#);
-        assert_unsupported(&todo);
+        let doc = super::import(&raw_docx(&todo), &ImportOptions::default()).unwrap().doc;
+        assert_eq!((&doc.blocks[0].kind, tracked_runs(&doc.blocks[0].text)[0].0.as_str()), (&BlockKind::Text, "☑ done"));
+        let todo = wml(r#"<w:p><w:pPr><w:rPr><w:ins w:id="1"/></w:rPr></w:pPr><w:ins w:id="1"><w:r><w:t>☑ done</w:t></w:r></w:ins></w:p><w:p/>"#);
+        let doc = super::import(&raw_docx(&todo), &ImportOptions::default()).unwrap().doc;
+        assert_eq!((&doc.blocks[0].kind, tracked_runs(&doc.blocks[0].text)[0].0.as_str()), (&BlockKind::Todo { done: true }, "done"));
         let section_break = wml(r#"<w:p><w:pPr><w:sectPr/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#);
         assert_unsupported(&section_break);
 
         let callout = wml(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:fill="FFFF00"/></w:tcPr><w:p><w:ins w:id="1"><w:r><w:t>💡 text</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
-        assert_unsupported(&callout);
+        for (main, text) in [(callout.clone(), "💡 text"), (callout.replace("💡 text", "💡"), "💡")] {
+            let doc = super::import(&raw_docx(&main), &ImportOptions::default()).unwrap().doc;
+            assert!(matches!(doc.blocks[0].kind, BlockKind::Callout { .. }));
+            assert_eq!(tracked_runs(&doc.blocks[0].children[0].text)[0].0, text);
+        }
         let borderless = wml(r#"<w:tbl><w:tblPr><w:tblBorders xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><top w:val="nil"/><left w:val="nil"/><bottom w:val="nil"/><right w:val="nil"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>"#);
-        assert_unsupported(&borderless);
+        // It stays a table, whose cells keep their revisions.
+        let opened = super::import(&raw_docx(&borderless), &ImportOptions { columns: true, ..Default::default() }).unwrap();
+        let BlockKind::Table(table) = &opened.doc.blocks[0].kind else { panic!("expected a table"); };
+        assert_eq!(tracked_runs(&table.rows[0][0].blocks[0].text).len(), 1);
         let trailing_empty = wml(r#"<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:ins w:id="1"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
         let trailing_empty_bytes = related_docx("word/document.xml", &trailing_empty, &[]);
         let mut trailing_empty_doc = super::import(&trailing_empty_bytes, &ImportOptions::default()).unwrap();
@@ -8767,7 +8925,7 @@ mod word_art_preflight_tests {
         let base = package_with_image(&authored_docx(crate::model::WordArtWarp::Wave, false));
         let valid_root = std::env::temp_dir().join(format!("pureoffice-wordart-valid-{}", uuid::Uuid::new_v4()));
         assert!(!valid_root.exists());
-        assert!(super::import(&base, &ImportOptions { library_root: Some(&valid_root) }).is_ok());
+        assert!(super::import(&base, &ImportOptions { library_root: Some(&valid_root), ..Default::default() }).is_ok());
         assert!(valid_root.exists(), "image control was not extracted");
         std::fs::remove_dir_all(&valid_root).unwrap();
 
@@ -8775,7 +8933,7 @@ mod word_art_preflight_tests {
         let invalid = rewrite_main(&base, |xml| replace_once(xml, "</w14:shadow>", &format!("</w14:shadow>{duplicate_shadow}")));
         let rejected_root = std::env::temp_dir().join(format!("pureoffice-wordart-rejected-{}", uuid::Uuid::new_v4()));
         assert!(!rejected_root.exists());
-        assert!(matches!(super::import(&invalid, &ImportOptions { library_root: Some(&rejected_root) }), Err(ImportError::Unsupported(_))));
+        assert!(matches!(super::import(&invalid, &ImportOptions { library_root: Some(&rejected_root), ..Default::default() }), Err(ImportError::Unsupported(_))));
         assert!(!rejected_root.exists(), "rejected document wrote extracted media");
     }
 
@@ -8789,7 +8947,7 @@ mod word_art_preflight_tests {
         assert_eq!(source, valid);
 
         let valid_root = temp.0.join("valid-library");
-        assert!(super::import(&source, &ImportOptions { library_root: Some(&valid_root) }).is_ok());
+        assert!(super::import(&source, &ImportOptions { library_root: Some(&valid_root), ..Default::default() }).is_ok());
         assert!(valid_root.join("assets").is_dir(), "valid control did not extract media");
         assert_eq!(std::fs::read(&source_path).unwrap(), source);
 
@@ -8806,7 +8964,7 @@ mod word_art_preflight_tests {
 
         let rejected_root = temp.0.join("rejected-library");
         assert!(!rejected_root.exists());
-        assert!(super::import(&source, &ImportOptions { library_root: Some(&rejected_root) }).is_err());
+        assert!(super::import(&source, &ImportOptions { library_root: Some(&rejected_root), ..Default::default() }).is_err());
         assert!(!rejected_root.join("assets").exists(), "rejected document wrote extracted media");
         assert_eq!(std::fs::read(&source_path).unwrap(), source);
     }
@@ -8834,7 +8992,7 @@ mod word_art_preflight_tests {
         let original = bytes.clone();
         let library_root = std::env::temp_dir().join(format!("pureoffice-revision-rejected-{}", uuid::Uuid::new_v4()));
         assert!(!library_root.exists());
-        let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) });
+        let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root), ..Default::default() });
         assert!(matches!(result, Err(ImportError::Unsupported(_))));
         let wrote = library_root.exists();
         if wrote { let _ = std::fs::remove_dir_all(&library_root); }
@@ -8862,7 +9020,7 @@ mod word_art_preflight_tests {
             let bytes = package_with_story_part(&base, kind, target, &xml);
             let library_root = std::env::temp_dir().join(format!("pureoffice-wordart-nonmain-{root_name}-{}", uuid::Uuid::new_v4()));
             assert!(!library_root.exists());
-            let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) });
+            let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root), ..Default::default() });
             match result {
                 Err(ImportError::Unsupported(reason)) => {
                     assert!(reason.contains(target) && reason.contains("WordArt"), "{reason}");

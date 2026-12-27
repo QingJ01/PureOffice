@@ -1,6 +1,7 @@
-use statrs::distribution::{Continuous, ContinuousCDF, Normal, StudentsT};
+use statrs::distribution::{Continuous, ContinuousCDF, Normal};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -298,19 +299,8 @@ impl<'a> Model<'a> {
 
         let df = size - 1.0;
 
-        let t_dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::ERROR,
-                    cell,
-                    "Failed to construct Student's t distribution".to_string(),
-                )
-            }
-        };
-
-        // Two-sided CI => use 1 - alpha/2
-        let t_crit = t_dist.inverse_cdf(1.0 - alpha / 2.0);
+        // pureoffice: the solver of statrs never returns for a large sample
+        let t_crit = quantile::student_t_two_tailed(alpha, df);
         if !t_crit.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,

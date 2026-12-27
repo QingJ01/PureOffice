@@ -167,6 +167,12 @@ fn with_bookmark(names: Option<&str>, name: &str, add: bool) -> Option<String> {
     (!v.is_empty()).then(|| v.join(" "))
 }
 
+/// `names` without those in `taken`.
+pub(super) fn without_bookmarks(names: &str, taken: &rustc_hash::FxHashSet<String>) -> Option<String> {
+    let v: Vec<&str> = names.split(' ').filter(|n| !n.is_empty() && !taken.contains(*n)).collect();
+    (!v.is_empty()).then(|| v.join(" "))
+}
+
 /// Each bookmark's runs, merged where contiguous: (block, range, name).
 fn bookmark_instances(doc: &Document) -> Vec<(BlockId, Range<usize>, String)> {
     let mut out: Vec<(BlockId, Range<usize>, String)> = vec![];

@@ -2,6 +2,7 @@
 //! edits behind the table toolbar and the block menu.
 
 use super::core::{Core, EditKind, Pos, Seg, Selection, TITLE, block_at, block_at_mut};
+use super::erase::Area;
 use crate::model::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +188,7 @@ impl Core {
     /// adding rows and columns as needed, then selects them.
     pub(super) fn paste_table_matrix(&mut self, blocks: &[Block]) -> bool {
         let mut rest = blocks.iter().filter(|b| !(matches!(b.kind, BlockKind::Text) && b.text.is_empty() && b.children.is_empty()));
-        let (Some(Block { kind: BlockKind::Table(src), .. }), None) = (rest.next(), rest.next()) else { return false };
+        let (Some(BlockKind::Table(src)), None) = (rest.next().map(|b| &b.kind), rest.next()) else { return false };
         let (table, r0, c0) = match self.cell_range() {
             Some((id, r)) => (id, r.top, r.left),
             None => match self.cell_of(self.sel.head.block) {
@@ -267,12 +268,18 @@ impl Core {
 
     fn table_delete_cells(&mut self, s: CellSel) {
         let Some(t) = self.table(s.table) else { return };
-        if t.has_pending_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let r = s.raw(t);
+        let all = match s.kind {
+            CellSelKind::Rows => r.top == 0 && r.bottom + 1 >= t.rows.len(),
+            CellSelKind::Cols => r.left == 0 && r.right + 1 >= t.ncols(),
+            CellSelKind::Range => return,
+        };
+        if all && self.doc.tracking.enabled { self.tracked_delete(Area::Blocks(vec![s.table]), EditKind::Other); return; }
+        if t.has_pending_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled {
             if s.kind == CellSelKind::Cols { self.track_column_edit(s.table, r.left..r.right + 1, false); return; }
             if s.kind != CellSelKind::Rows || t.header_col || !super::core::rectangular_unmerged_table(t)
-                || r.top < t.header_rows || r.bottom - r.top + 1 >= t.rows.len() || self.path(s.table).is_none_or(|path| path.len() != 1)
+                || r.top < t.header_rows || self.path(s.table).is_none_or(|path| path.len() != 1)
             {
                 self.reject_track_edit(super::core::TrackEditError::Structure);
                 return;
@@ -285,11 +292,6 @@ impl Core {
             self.select_cells(CellSel { table: s.table, anchor: (r.top, 0), head: (r.bottom, 0), kind: CellSelKind::Rows });
             return;
         }
-        let all = match s.kind {
-            CellSelKind::Rows => r.top == 0 && r.bottom + 1 >= t.rows.len(),
-            CellSelKind::Cols => r.left == 0 && r.right + 1 >= t.ncols(),
-            CellSelKind::Range => return,
-        };
         let first = t.cells().next().and_then(|(_, _, c)| first_leaf(&c.blocks));
         self.cell_sel = None;
         if all {
@@ -366,9 +368,12 @@ impl Core {
 
     /// Empties the selected cells (Backspace, ⌘X); the selection stays.
     pub fn table_clear_cells(&mut self) {
-        if self.guard_selected_pending_table_rows() { return; }
-        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some(s) = self.cell_sel else { return };
+        if self.doc.tracking.enabled {
+            if !self.guard_pending_moves() { self.tracked_delete(Area::Cells(s.table, self.selected_cells()), EditKind::Other); }
+            return;
+        }
+        if self.guard_selected_pending_table_rows() { return; }
         self.edit_cells(|c| c.blocks = vec![Block::text("")]);
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
     }
@@ -404,11 +409,12 @@ impl Core {
     pub fn set_table_look(&mut self, table: BlockId, f: impl FnOnce(&mut Option<crate::model::TableLook>, &mut usize, &mut bool)) -> bool {
         if self.guard_pending_table_rows(table) { return false; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Formatting); return false; }
-        let Some(Block { kind: BlockKind::Table(t), ext: old, .. }) = self.block(table) else { return false };
+        let Some(b) = self.block(table) else { return false };
+        let (BlockKind::Table(t), old) = (&b.kind, &b.ext) else { return false };
         let mut ext = old.as_deref().cloned().unwrap_or_default();
         let (mut rows, mut col) = (t.header_rows, t.header_col);
         f(&mut ext.table, &mut rows, &mut col);
-        if ext.table.as_ref().is_some_and(|l| crate::table_style::table_style(&l.style).is_none()) { ext.table = None; }
+        if ext.table.as_ref().is_some_and(|l| crate::table_style::table_style(&l.style).is_none() && l.style != crate::table_style::PLAIN) { ext.table = None; }
         let rows = rows.min(t.rows.len());
         let new = (ext != Default::default()).then(|| Box::new(ext));
         if new == *old && (rows, col) == (t.header_rows, t.header_col) { return false; }
@@ -597,6 +603,8 @@ mod tests {
                     3 => core.table_merge(), 4 => core.table_unmerge(), 5 => core.table_clear_cells(), 6 => { core.table_move_selected(3); },
                     7 => core.table_toggle_header_row(table), 8 => { core.table_set_width(table, 0, 500.); }, 9 => core.table_distribute(table), _ => core.table_set_bg(None),
                 }
+                // (What is in the cells is not the structure: deleting that is recorded.)
+                if tracking && operation == 5 { assert!(core.take_track_error().is_none() && core.review_all(false) > 0); continue }
                 assert_eq!(core.take_track_error(), Some(TrackEditError::PendingRowRevisions), "{tracking} {operation}");
                 assert_eq!((core.doc, core.sel, core.cell_sel), before);
             }
@@ -621,9 +629,12 @@ mod tests {
         c.table_delete_selected();
         assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
         c.table_mut(table).unwrap().header_rows = 0;
+        // All of its rows are the table, which is deleted as a whole.
         c.select_cells(CellSel { table, anchor: (0, 0), head: (2, 0), kind: CellSelKind::Rows });
         let before = (c.doc.clone(), c.sel, c.cell_sel);
         c.table_delete_selected();
+        assert!(c.table(table).unwrap().whole_revision().is_some_and(|t| t.kind == TrackKind::Del) && c.cell_sel.is_none());
+        assert!(c.undo());
         assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
         c.table_mut(table).unwrap().merge(CellRange::span((1, 0), (1, 1)));
         let before = c.doc.clone();

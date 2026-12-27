@@ -16,6 +16,8 @@ pub mod ppt;
 pub mod tables;
 mod inheritance;
 mod liststyle;
+mod shared;
+pub use shared::Shared;
 pub mod smartart;
 mod template;
 mod smartart_ooxml;
@@ -720,18 +722,18 @@ struct PartEdit {
 pub struct Presentation {
     pub pkg: Package,
     pub size: (i64, i64),
-    pub slides: Vec<Slide>,
+    pub slides: Vec<Shared<Slide>>,
     pub theme: Theme,
     main: String,
     /// Slides deleted since opening (parts to drop on save).
     removed: Vec<String>,
     order_dirty: bool,
     /// layout/master part → placeholders by key ("title", "body", "idx:3").
-    phs: HashMap<String, HashMap<String, PhInfo>>,
+    phs: Shared<HashMap<String, HashMap<String, PhInfo>>>,
     /// master part → (title sizes, body sizes, other sizes) by level.
-    styles: HashMap<String, [Vec<f32>; 3]>,
+    styles: Shared<HashMap<String, [Vec<f32>; 3]>>,
     /// Editable slide master/layout parts, keyed by package part.
-    master_parts: HashMap<String, PartEdit>,
+    master_parts: Shared<HashMap<String, PartEdit>>,
     /// 参考线 and 网格 of the slide view.
     pub view: guides::View,
     /// 自定义放映, written when `shows_dirty` or the slide order changes.
@@ -750,6 +752,9 @@ fn ph_kind(t: &str) -> usize {
 }
 
 // Edits inside a group only dirty the edited child; its imported ancestors must be rewritten too.
+/// Whether `f` is true of one of the shapes or of a shape inside one.
+fn any_shape(shapes: &[Shape], f: &impl Fn(&Shape) -> bool) -> bool { shapes.iter().any(|s| f(s) || any_shape(&s.children, f)) }
+
 fn propagate_group_dirty(shape: &mut Shape) -> Result<bool, String> {
     let mut dirty = shape.dirty;
     for child in &mut shape.children {
@@ -793,14 +798,14 @@ impl Presentation {
         let rels = pkg.rels(&main);
         let mut theme: Theme = rels.iter().find(|r| r.short_kind() == "theme").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).map(|t| read_theme(&t)).unwrap_or_default();
         if let Some(map) = rels.iter().find(|r| r.short_kind() == "slideMaster").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).and_then(|m| m.el("clrMap").map(|c| c.attrs.iter().map(|(k, v)| (k.rsplit(':').next().unwrap_or(k).to_string(), v.clone())).collect())) { theme.map = map; }
-        let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: HashMap::new(), styles: HashMap::new(), master_parts: HashMap::new(), view: Default::default(), custom_shows: vec![], shows_dirty: false, first_number: pres.int("firstSlideNum").and_then(|n| i32::try_from(n).ok()).unwrap_or(1) };
+        let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: Default::default(), styles: Default::default(), master_parts: Default::default(), view: Default::default(), custom_shows: vec![], shows_dirty: false, first_number: pres.int("firstSlideNum").and_then(|n| i32::try_from(n).ok()).unwrap_or(1) };
         p.read_view();
         let ids: Vec<(String, String)> = pres.el("sldIdLst").map(|l| l.els("sldId").filter_map(|s| Some((s.attr("r:id")?.to_string(), s.attr("id").unwrap_or("").to_string()))).collect()).unwrap_or_default();
         let mut slide_ids = vec![];
         for (rid, sid) in ids {
             if let Some(r) = rels.iter().find(|r| r.id == rid) {
                 let slide = p.read_slide(&r.target)?;
-                p.slides.push(slide);
+                p.slides.push(slide.into());
                 slide_ids.push(sid);
             }
         }
@@ -1457,7 +1462,7 @@ impl Presentation {
         }
         let slide = self.read_slide(&part).expect("generated slide");
         let at = after.map(|a| a + 1).unwrap_or(self.slides.len()).min(self.slides.len());
-        self.slides.insert(at, slide);
+        self.slides.insert(at, slide.into());
         self.order_dirty = true;
         self.refresh_fields();
         at
@@ -1469,7 +1474,7 @@ impl Presentation {
             self.refresh_fields();
             // The section keeps going from the next slide, unless that one starts its own.
             if s.section.is_some() && let Some(next) = self.slides.get_mut(ix) && next.section.is_none() { next.section = s.section.clone(); }
-            self.removed.push(s.part);
+            self.removed.push(s.into_inner().part);
             self.order_dirty = true;
         }
     }
@@ -1702,7 +1707,7 @@ impl Presentation {
     pub fn save(&mut self) -> Result<Vec<u8>, String> {
         self.drop_dangling_jumps();
         self.write_master_parts()?;
-        let mut slides=self.slides.clone();for slide in &mut slides{for shape in &mut slide.shapes{propagate_group_dirty(shape)?;}}self.slides=slides;
+        let mut slides=self.slides.clone();for slide in &mut slides {if any_shape(&slide.shapes,&|s|s.dirty) {for shape in &mut slide.shapes {propagate_group_dirty(shape)?;}}}self.slides=slides;
         let chart_writes=self.validate_chart_models()?;
         fn validate_native(pkg:&Package,candidate:&mut Package,shapes:&[Shape])->Result<(),String>{
             let mut pending:Vec<_>=shapes.iter().collect();
@@ -1745,7 +1750,7 @@ impl Presentation {
         if self.shows_dirty { self.write_custom_shows(); }
         if self.slides.iter().any(|s| s.comments_dirty) {
             self.write_comments();
-            for s in &mut self.slides { s.comments_dirty = false; }
+            for s in &mut self.slides { if s.comments_dirty { s.comments_dirty = false; } }
         }
         for i in 0..self.slides.len() {
             if self.slides[i].notes_dirty {
@@ -1764,11 +1769,12 @@ impl Presentation {
             }
         }
         for s in &mut self.slides {
-            s.animations.reconcile(&s.shapes);
+            if !s.animations.effects.is_empty() {let s=&mut **s;s.animations.reconcile(&s.shapes);}
             write_charts(&mut self.pkg, &s.shapes,&chart_writes);
             if !s.dirty&&!s.animations.dirty {
                 continue;
             }
+            let s=&mut **s;
             let xml = write_slide(s, &self.pkg);
             self.pkg.put(&s.part, xml.clone(), Some(SLIDE_CT));
             s.src = xml;
@@ -1956,7 +1962,11 @@ impl Presentation {
                 }
             }
         }
-        for i in 0..self.slides.len() { let n = self.slide_number(i).to_string(); walk(&mut self.slides[i].shapes, &n); }
+        for i in 0..self.slides.len() {
+            let n = self.slide_number(i).to_string();
+            let old = |s: &Shape| s.text.as_ref().is_some_and(|t| t.paras.iter().flat_map(|p| &p.runs).any(|r| r.field.as_deref() == Some("slidenum") && r.text != n));
+            if any_shape(&self.slides[i].shapes, &old) { walk(&mut self.slides[i].shapes, &n); }
+        }
     }
 
     /// 页眉和页脚 on slide `ix`: `kind` is "sldNum", "dt" or "ftr"; `text`

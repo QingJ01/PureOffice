@@ -23,26 +23,28 @@ pub fn note_spans(rt: &RichText) -> Vec<(usize, bool, String)> {
 /// markers with a roman label) per block — paint numbers markers and the
 /// rail rows from the same walk `eq_numbers` uses.
 pub fn note_numbers(doc: &Document) -> rustc_hash::FxHashMap<BlockId, u32> {
-    fn walk(blocks: &[Block], map: &mut rustc_hash::FxHashMap<BlockId, u32>, n: &mut u32) {
-        for b in blocks {
-            let foot = note_spans(&b.text).into_iter().filter(|(_, end, _)| !*end).count() as u32;
-            if foot > 0 {
-                map.insert(b.id, *n);
-                *n += foot;
-            }
-            if let crate::model::BlockKind::Table(t) = &b.kind {
-                for row in &t.rows {
-                    for cell in row {
-                        walk(&cell.blocks, map, n);
-                    }
+    let mut map = rustc_hash::FxHashMap::default();
+    number(&doc.blocks, &mut map, &mut 1);
+    map
+}
+
+/// The same from a block on: `n` is the number its first footnote gets.
+pub fn number(blocks: &[Block], map: &mut rustc_hash::FxHashMap<BlockId, u32>, n: &mut u32) {
+    for b in blocks {
+        let foot = note_spans(&b.text).into_iter().filter(|(_, end, _)| !*end).count() as u32;
+        if foot > 0 {
+            map.insert(b.id, *n);
+            *n += foot;
+        }
+        if let crate::model::BlockKind::Table(t) = &b.kind {
+            for row in &t.rows {
+                for cell in row {
+                    number(&cell.blocks, map, n);
                 }
             }
-            walk(&b.children, map, n);
         }
+        number(&b.children, map, n);
     }
-    let mut map = rustc_hash::FxHashMap::default();
-    walk(&doc.blocks, &mut map, &mut 1);
-    map
 }
 
 /// The marker's label: footnotes number from 1, endnotes use a dagger (their
@@ -67,10 +69,10 @@ pub fn display_text(rt: &RichText, mut foot_no: u32) -> RichText {
 }
 
 pub fn style() -> super::layout::RunStyle {
-    super::layout::RunStyle {size:10.5,line:14.,before:0.,after:0.,indent:0.,bold:false,mono:false,strike:false,ink:None}
+    super::layout::RunStyle {size:10.5,line:14.,before:0.,after:0.,indent:0.,marker:0.,bold:false,mono:false,strike:false,ink:None}
 }
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq)]
 pub struct NoteLine {
     pub pos: Pos,
     pub text: RichText,
@@ -78,15 +80,17 @@ pub struct NoteLine {
     pub h: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Endnote {
     pub pos: Pos,
     pub text: RichText,
 }
 
-struct Note {
-    pos: Pos,
-    end: bool,
+/// A note as it was measured for the column its reference is in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub pos: Pos,
+    pub end: bool,
     body: RichText,
     lines: Vec<NoteLine>,
     height: f32,
@@ -94,41 +98,33 @@ struct Note {
 
 pub const GAP: f32=12.;
 
-pub struct Flow {
-    notes: Vec<Note>,
-    by_block: rustc_hash::FxHashMap<BlockId,Vec<usize>>,
-    seen: rustc_hash::FxHashSet<usize>,
-    ends: Vec<Endnote>,
+/// The notes of `b`, the first footnote numbered `number`, go after `notes`.
+pub fn lay(b: &Block,mut number: u32,width: f32,measure: super::layout::Measure,notes: &mut Vec<Note>) {
+    let style=style();
+    for (r,m) in b.text.spans() {
+        let Some(InlineKind::Note(n))=m.inline.as_ref().map(|i|&i.kind) else {continue;};
+        for (off,_) in b.text.text[r.clone()].char_indices().filter(|(_,c)|*c=='\u{fffc}') {
+            let pos=Pos::new(b.id,r.start+off);
+            let mut body=RichText::plain(format!("{} ",label(n.end,number)));if !n.end {number+=1;}
+            if n.body.is_empty() {body.push("…",Default::default());} else {body.append(&n.body);}
+            let block=Block::new(crate::model::BlockKind::Text,body);
+            let lines:Vec<_>=if n.end {vec![]} else {measure(&block,&style,width).into_iter().map(|line|NoteLine {pos,text:block.text.slice(line.start..line.end),y:0.,h:line.h_or(style.line)}).collect()};
+            let height=lines.iter().map(|l|l.h).sum();
+            notes.push(Note {pos,end:n.end,body:block.into_data().text,lines,height});
+        }
+    }
 }
 
-impl Flow {
-    pub fn new_with_numbers(doc: &Document,width: f32,measure: super::layout::Measure,numbers: &rustc_hash::FxHashMap<BlockId,u32>) -> Self {
-        let mut flow=Self {notes:vec![],by_block:Default::default(),seen:Default::default(),ends:vec![]};
-        let style=style();
-        doc.for_each_block(|b| {
-            let mut number=numbers.get(&b.id).copied().unwrap_or(1);
-            for (r,m) in b.text.spans() {
-                let Some(InlineKind::Note(n))=m.inline.as_ref().map(|i|&i.kind) else {continue;};
-                for (off,_) in b.text.text[r.clone()].char_indices().filter(|(_,c)|*c=='\u{fffc}') {
-                    let pos=Pos::new(b.id,r.start+off);
-                    let mut body=RichText::plain(format!("{} ",label(n.end,number)));if !n.end {number+=1;}
-                    if n.body.is_empty() {body.push("…",Default::default());} else {body.append(&n.body);}
-                    let block=Block::new(crate::model::BlockKind::Text,body);
-                    let lines:Vec<_>=if n.end {vec![]} else {measure(&block,&style,width).into_iter().map(|line|NoteLine {pos,text:block.text.slice(line.start..line.end),y:0.,h:line.h_or(style.line)}).collect()};
-                    let height=lines.iter().map(|l|l.h).sum();
-                    flow.by_block.entry(b.id).or_default().push(flow.notes.len());
-                    flow.notes.push(Note {pos,end:n.end,body:block.text,lines,height});
-                }
-            }
-        });
-        flow
-    }
+/// Placing the notes of a top-level block: `seen` are those on a page already.
+pub struct Flow<'a> { pub notes: &'a [Note], pub seen: &'a mut Vec<usize> }
 
+impl Flow<'_> {
     pub fn refs(&self,id: BlockId,range: std::ops::Range<usize>) -> Vec<usize> {
-        self.by_block.get(&id).into_iter().flatten().copied().filter(|i|!self.seen.contains(i)&&range.contains(&self.notes[*i].pos.offset)).collect()
+        (0..self.notes.len()).filter(|i|self.notes[*i].pos.block==id&&!self.seen.contains(i)&&range.contains(&self.notes[*i].pos.offset)).collect()
     }
 
     pub fn atomic_refs(&self,b: &Block) -> Vec<usize> {
+        if self.notes.is_empty() {return vec![];}
         let mut refs=self.refs(b.id,0..usize::MAX);
         if let crate::model::BlockKind::Table(t)=&b.kind {
             for row in &t.rows {for cell in row {if !cell.is_covered() {for child in &cell.blocks {refs.extend(self.atomic_refs(child));}}}}
@@ -145,14 +141,11 @@ impl Flow {
         refs.iter().find(|i|!self.notes[**i].end).and_then(|i|self.notes[*i].lines.first()).map_or(0.,|l|l.h)
     }
 
-    pub fn accept(&mut self,refs: &[usize],page: &mut super::layout::Page) {
-        for &i in refs {if self.seen.insert(i) {
-            if self.notes[i].end {self.ends.push(Endnote {pos:self.notes[i].pos,text:self.notes[i].body.clone()});} else {page.notes.extend(self.notes[i].lines.clone());}
+    pub fn accept(&mut self,refs: &[usize],page: &mut super::layout::Page,ends: &mut Vec<Endnote>) {
+        for &i in refs {if !self.seen.contains(&i) {
+            self.seen.push(i);
+            if self.notes[i].end {ends.push(Endnote {pos:self.notes[i].pos,text:self.notes[i].body.clone()});} else {page.notes.extend(self.notes[i].lines.clone());}
         }}
-    }
-
-    pub fn take_endnotes(self) -> Vec<Endnote> {
-        self.ends
     }
 }
 
@@ -175,7 +168,7 @@ pub fn finish_page(pages: &mut Vec<super::layout::Page>,mut page: super::layout:
     continuation_pages(pages,remaining,height,"脚注（续） / Footnotes continued",setup,content_w);
 }
 
-fn continuation_pages(pages: &mut Vec<super::layout::Page>,mut lines: std::collections::VecDeque<NoteLine>,height: f32,title: &'static str,setup: crate::page::PageSetup,content_w: f32) {
+fn continuation_pages(pages: &mut Vec<super::layout::Page>,mut lines: std::collections::VecDeque<NoteLine>,height: f32,title: &'static str,setup: std::sync::Arc<crate::page::PageSetup>,content_w: f32) {
     while !lines.is_empty() {
         let mut page=super::layout::Page {note_title:Some(title),setup:setup.clone(),content_w,content_h:height,..Default::default()};let mut y=24.;
         while lines.front().is_some_and(|l|y+l.h<=height+0.01)||page.notes.is_empty() {
@@ -186,10 +179,10 @@ fn continuation_pages(pages: &mut Vec<super::layout::Page>,mut lines: std::colle
     }
 }
 
-pub fn remeasure_endnotes(notes: Vec<Endnote>, width: f32, measure: super::layout::Measure) -> Vec<NoteLine> {
+pub fn remeasure_endnotes(notes: &[Endnote], width: f32, measure: super::layout::Measure) -> Vec<NoteLine> {
     let style = style();
-    notes.into_iter().flat_map(|note| {
-        let block = Block::new(BlockKind::Text, note.text);
+    notes.iter().flat_map(|note| {
+        let block = Block::new(BlockKind::Text, note.text.clone());
         let pos = note.pos;
         measure(&block, &style, width).into_iter().map(move |line| NoteLine {
             pos, text: block.text.slice(line.start..line.end), y: 0., h: line.h_or(style.line),
@@ -197,7 +190,7 @@ pub fn remeasure_endnotes(notes: Vec<Endnote>, width: f32, measure: super::layou
     }).collect()
 }
 
-pub fn append_endnotes(pages: &mut Vec<super::layout::Page>,lines: Vec<NoteLine>,setup: &crate::page::PageSetup) {
+pub fn append_endnotes(pages: &mut Vec<super::layout::Page>,lines: Vec<NoteLine>,setup: &std::sync::Arc<crate::page::PageSetup>) {
     continuation_pages(pages,lines.into(),setup.content_h(),"尾注 / Endnotes",setup.clone(),setup.content_w());
 }
 

@@ -69,6 +69,7 @@ impl<'a> Model<'a> {
                         ));
                     }
 
+                    let right = self.last_used_cell(&left, &right, cell)?;
                     for row in left.row..=right.row {
                         for column in left.column..=right.column {
                             match self.evaluate_cell(CellReferenceIndex {
@@ -206,12 +207,33 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let mut count = 0.0;
-        let mut sum = 0.0;
-        if let Err(e) = self.for_each_value(args, cell, |f| {
-            count += 1.0;
-            sum += f;
-        }) {
-            return e;
+        let mut sum: f64 = 0.0;
+        for arg in args {
+            // pureoffice: the totals start from zero, and so must this.
+            if matches!(arg, Node::RangeKind { .. }) && sum.to_bits() == 0 {
+                if let CalcResult::Range { left, right } = self.evaluate_node_in_context(arg, cell)
+                {
+                    let right = match self.last_used_cell(&left, &right, cell) {
+                        Ok(right) => right,
+                        Err(error) => return error,
+                    };
+                    match self.running_totals(&left, &right, true) {
+                        Some(Ok(totals)) => {
+                            count += totals.numbers;
+                            sum = totals.sum;
+                            continue;
+                        }
+                        Some(Err(error)) => return error,
+                        None => {}
+                    }
+                }
+            }
+            if let Err(e) = self.for_each_value(std::slice::from_ref(arg), cell, |f| {
+                count += 1.0;
+                sum += f;
+            }) {
+                return e;
+            }
         }
 
         if count == 0.0 {
@@ -351,6 +373,14 @@ impl<'a> Model<'a> {
                             "Ranges are in different sheets".to_string(),
                         );
                     }
+                    let right = match self.last_used_cell(&left, &right, cell) {
+                        Ok(right) => right,
+                        Err(error) => return error,
+                    };
+                    if let Some(Ok(totals)) = self.running_totals(&left, &right, false) {
+                        result += totals.numbers;
+                        continue;
+                    }
                     for row in left.row..(right.row + 1) {
                         for column in left.column..(right.column + 1) {
                             if let CalcResult::Number(_) = self.evaluate_cell(CellReferenceIndex {
@@ -386,6 +416,14 @@ impl<'a> Model<'a> {
                             cell,
                             "Ranges are in different sheets".to_string(),
                         );
+                    }
+                    let right = match self.last_used_cell(&left, &right, cell) {
+                        Ok(right) => right,
+                        Err(error) => return error,
+                    };
+                    if let Some(Ok(totals)) = self.running_totals(&left, &right, false) {
+                        result += totals.filled;
+                        continue;
                     }
                     for row in left.row..(right.row + 1) {
                         for column in left.column..(right.column + 1) {

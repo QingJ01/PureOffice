@@ -13,6 +13,7 @@ use crate::functions::{
         binary_search_descending_or_greater, binary_search_descending_or_smaller,
         binary_search_or_greater, binary_search_or_smaller,
     },
+    exact_lookup::Equality,
     util::{compare_values, from_wildcard_to_regex, result_matches_regex},
 };
 
@@ -232,6 +233,22 @@ impl<'a> Model<'a> {
                     row: row2,
                     column: col2,
                 };
+                let from_the_end = search_mode == SearchMode::LastToFirst;
+                if match_mode == MatchMode::Exact
+                    && (from_the_end || search_mode == SearchMode::FirstToLast)
+                {
+                    return match self.exact_position(
+                        &lookup_value,
+                        &left,
+                        &right,
+                        Equality::Exact,
+                        from_the_end,
+                        |array| linear_search(&lookup_value, array, &search_mode, match_mode),
+                    ) {
+                        Some(idx) => CalcResult::Number(idx as f64 + 1.0),
+                        None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
+                    };
+                }
                 self.prepare_array(&left, &right, is_col_vec)
             }
             CalcResult::Array(rows) => {

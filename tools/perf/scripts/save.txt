@@ -1,0 +1,10 @@
+# 文字、Markdown、演示、表格：改一处，⌘S，看写盘时卡多久
+resize 1280 800
+wait 1500
+click 640 480
+wait 300
+type 7
+key enter
+wait 300
+bench 1 key cmd-s
+blocks 2500

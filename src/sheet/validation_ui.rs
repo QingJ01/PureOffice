@@ -273,8 +273,8 @@ impl SheetView {
         let Some(Dlg::ValidationAlert(alert))=&self.dlg else{return;};
         let (sheet,row,column,value,message)=(alert.sheet,alert.row,alert.column,alert.value.clone(),alert.message.clone());
         self.close_dlg(window,cx);
-        match self.wb.model.set_user_input(sheet,row,column,&value) {
-            Ok(())=>{self.wb.auto_evaluate();self.changed(cx);self.note=Some(message.into());},
+        match self.wb.evaluate_once(|w|w.model.set_user_input(sheet,row,column,&value)) {
+            Ok(())=>{self.changed(cx);self.note=Some(message.into());},
             Err(e)=>self.note=Some(e.into()),
         }
         cx.notify();
@@ -285,7 +285,7 @@ impl SheetView {
         let sheet=self.sheet();
         let value=self.wb.dv_choice_input(sheet,row,col,&value);
         match submit_cell_input(&mut self.wb,sheet,row,col,&value) {
-            Ok(warning)=>{self.wb.auto_evaluate();self.changed(cx);if let Some(warning)=warning {self.note=Some(warning.into());}},
+            Ok(warning)=>{self.changed(cx);if let Some(warning)=warning {self.note=Some(warning.into());}},
             Err(e)=>self.note=Some(e.into()),
         }
         cx.notify();

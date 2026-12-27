@@ -9,9 +9,10 @@ use crate::input::{TextField, TextFieldEvent};
 use crate::model::Document;
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
-use crate::save_conflict::{FileFingerprint,SaveTarget};
+use crate::save_conflict::FileFingerprint;
+use crate::saving::{Job,Saver};
 use gpui::*;
-use pureoffice_opc::Family;
+use pureoffice_opc::{Family, FileKind};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -20,8 +21,7 @@ pub struct MdView {
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
-    save_pending: bool,
-    save_fingerprint: Option<FileFingerprint>,
+    saver: Saver,
     pub ribbon: crate::ribbon::RibbonState,
     pub note: Option<SharedString>,
     source_path: Option<PathBuf>,
@@ -29,10 +29,34 @@ pub struct MdView {
     source: Option<Entity<TextField>>,
     raw_edit: Option<(crate::model::BlockId,Entity<TextField>,bool)>,
     source_last: String,
-    source_undo: Vec<String>,
-    source_redo: Vec<String>,
+    source_undo: Vec<SourceEdit>,
+    source_redo: Vec<SourceEdit>,
+    /// The word count of a version of `editor`'s document.
+    words: std::cell::Cell<Option<(u64,usize)>>,
     source_find: Option<(Entity<TextField>,Entity<TextField>)>,
     _subs: Vec<Subscription>,
+}
+
+/// One change to the source text: what was at `at`, and what is there now.
+struct SourceEdit { at: usize, old: String, new: String }
+
+fn markdown_of(doc: Document) -> crate::markdown::Export {
+    // The file name is the title; the text holds only the blocks.
+    crate::markdown::export(&Document { title: Default::default(), ..doc }, &crate::markdown::Options { assets: Some("assets"), ..Default::default() })
+}
+
+/// The pictures next to the text, in `dir`. Never over a different file.
+fn write_assets(ex: &crate::markdown::Export, dir: &std::path::Path) -> anyhow::Result<()> {
+    for (src, rel) in &ex.files {
+        let to = dir.join(rel);
+        if let Some(p) = to.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let data=std::fs::read(src)?;
+        if to.exists() && std::fs::read(&to)?!=data { anyhow::bail!("Asset already exists with different content: {}",to.display()); }
+        if !to.exists() { crate::store::write_atomic(&to,&data)?; }
+    }
+    Ok(())
 }
 
 impl MdView {
@@ -54,7 +78,7 @@ impl MdView {
             _ => {}
         })];
         let source_path=path.clone();
-        MdView { editor, path, title, dirty: false, save_pending:false, save_fingerprint:None, ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], source_find:None, _subs: subs }
+        MdView { editor, path, title, dirty: false, saver:Saver::default(), ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], words:Default::default(), source_find:None, _subs: subs }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
@@ -64,13 +88,7 @@ impl MdView {
     fn bytes(&self, cx: &App) -> Vec<u8> {
         if let Some(source)=&self.source { return source.read(cx).text.as_bytes().to_vec(); }
         if let Some((bytes, fingerprint)) = &self.original && *fingerprint == self.fingerprint(cx) { return bytes.clone(); }
-        self.markdown(cx).text.into_bytes()
-    }
-
-    fn markdown(&self, cx: &App) -> crate::markdown::Export {
-        // The file name is the title; the text holds only the blocks.
-        let doc = Document { title: Default::default(), ..self.editor.read(cx).core.doc.clone() };
-        crate::markdown::export(&doc, &crate::markdown::Options { assets: Some("assets"), ..Default::default() })
+        markdown_of(self.editor.read(cx).core.doc.clone()).text.into_bytes()
     }
 
     fn export_html_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -108,45 +126,6 @@ impl MdView {
         }).detach();
     }
 
-    fn save_approved(&mut self, path: PathBuf, target: SaveTarget, cx: &mut Context<Self>) {
-        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
-        let ex = self.markdown(cx);
-        let raw = self.source.is_some();
-        let unchanged = self.original.as_ref().is_some_and(|(_, fingerprint)| *fingerprint == self.fingerprint(cx));
-        let same_path = self.path.as_ref() == Some(&path);
-        let bytes = if raw || unchanged && same_path { self.bytes(cx) } else { ex.text.as_bytes().to_vec() };
-        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let res = (|| -> anyhow::Result<Option<FileFingerprint>> {
-            if ex.missing > 0 && !(raw || unchanged && same_path) { anyhow::bail!("Missing {} image(s)", ex.missing); }
-            if !(raw || unchanged && same_path) {
-            for (src, rel) in &ex.files {
-                let to = dir.join(rel);
-                if let Some(p) = to.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                let data=std::fs::read(src)?;
-                if to.exists() && std::fs::read(&to)?!=data { anyhow::bail!("Asset already exists with different content: {}",to.display()); }
-                if !to.exists() { crate::store::write_atomic(&to,&data)?; }
-            }
-            }
-            target.write(&path, &bytes)
-        })();
-        match res {
-            Ok(fingerprint) => {
-                self.save_fingerprint = fingerprint;
-                self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.source_path = Some(path.clone());
-                self.path = Some(path);
-                self.dirty = false;
-                self.note = None;
-                self.original = Some((bytes, self.fingerprint(cx)));
-                cx.emit(DocViewEvent::Saved);
-            }
-            Err(e) => self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()),
-        }
-        cx.notify();
-    }
-
     fn mark(&mut self, m: Mark, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_field().is_some() { self.note=Some("源码模式请直接编辑 Markdown / Edit Markdown syntax in source mode".into()); cx.notify(); return; }
         self.editor.update(cx, |e, cx| e.toggle_mark(m, window, cx));
@@ -180,7 +159,7 @@ impl MdView {
         let field=cx.new(|cx| { let mut f=TextField::new("Markdown",cx); f.multiline=true; f.wrap=true; f.mono=true; f.history_events=true; f.size=14.; f.set_text(text,cx); f });
         self.source_last=text.into(); self.source_undo.clear(); self.source_redo.clear();
         self._subs.push(cx.subscribe_in(&field,window,|v,f,ev:&TextFieldEvent,_,cx| {
-            if *ev==TextFieldEvent::Changed { v.source_undo.push(std::mem::replace(&mut v.source_last,f.read(cx).text.clone())); if v.source_undo.len()>100 { v.source_undo.remove(0); } v.source_redo.clear(); v.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify(); }
+            if *ev==TextFieldEvent::Changed { v.note_source_edit(&f.read(cx).text); v.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify(); }
             if matches!(ev,TextFieldEvent::Undo|TextFieldEvent::Redo) { v.source_history(*ev==TextFieldEvent::Redo,cx); }
         }));
         field
@@ -205,12 +184,22 @@ impl MdView {
         self.note=None;window.focus(&self.editor.focus_handle(cx));cx.emit(DocViewEvent::Changed);cx.notify();
     }
 
+    fn note_source_edit(&mut self, text: &str) {
+        let (old,new)=crate::editor::field::difference(&self.source_last,text);
+        self.source_redo.clear();
+        if old.is_empty() && new.is_empty() { return; }
+        let edit=SourceEdit { at:old.start, old:self.source_last[old.clone()].into(), new:text[new].into() };
+        self.source_last.replace_range(old,&edit.new);
+        self.source_undo.push(edit); if self.source_undo.len()>100 { self.source_undo.remove(0); }
+    }
+
     fn source_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         let Some(source)=self.editing_field().cloned() else { return };
-        let value=if redo { self.source_redo.pop() } else { self.source_undo.pop() };
-        if let Some(text)=value {
-            let old=std::mem::replace(&mut self.source_last,text.clone()); if redo { self.source_undo.push(old); } else { self.source_redo.push(old); }
-            source.update(cx,|f,cx|f.set_text(&text,cx)); self.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify();
+        if let Some(e)=if redo { self.source_redo.pop() } else { self.source_undo.pop() } {
+            let (from,to)=if redo { (&e.old,&e.new) } else { (&e.new,&e.old) };
+            self.source_last.replace_range(e.at..e.at+from.len(),to);
+            if redo { self.source_undo.push(e); } else { self.source_redo.push(e); }
+            source.update(cx,|f,cx|f.set_text(&self.source_last,cx)); self.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify();
         }
     }
 
@@ -255,33 +244,83 @@ impl Focusable for MdView {
 impl EventEmitter<DocViewEvent> for MdView {}
 
 impl crate::compatibility::CompatibleSave for MdView {
-    fn save_pending(&self) -> bool {self.save_pending}
-    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn save_fingerprint(&self) -> Option<FileFingerprint> {self.save_fingerprint}
-    fn write_approved(&mut self,path:PathBuf,target:SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
+    /// The new [`MdView::original`]; `None` from source mode, which has its own text.
+    type Extra=Option<(Vec<u8>,String)>;
+    fn saver_mut(&mut self) -> &mut Saver {&mut self.saver}
+    fn edited(&mut self) -> &mut bool {&mut self.dirty}
+
+    fn copy_to_save(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> Option<Job<Self::Extra>> {
+        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());return None;}
+        self.note=None;
+        let doc=self.editor.read(cx).core.doc.clone();
+        let source=self.source.as_ref().map(|s|s.read(cx).text.clone());
+        let original=self.original.clone().filter(|_|self.path.as_deref()==Some(path));
+        let dir=path.parent().map(|p|p.to_path_buf()).unwrap_or_default();
+        Some(Job {kind:FileKind::Markdown,protection:None,build:Box::new(move|| {
+            if let Some(text)=source {return Ok((text.into_bytes(),None));}
+            let fingerprint=crate::docxml::serialize(&doc);
+            let bytes=match original {
+                Some((bytes,at)) if at==fingerprint=>bytes,
+                _=>{
+                    let ex=markdown_of(doc);
+                    if ex.missing>0 {return Err(format!("Missing {} image(s)",ex.missing));}
+                    write_assets(&ex,&dir).map_err(|e|e.to_string())?;
+                    ex.text.into_bytes()
+                }
+            };
+            Ok((bytes.clone(),Some((bytes,fingerprint))))
+        })})
+    }
+
+    fn save_done(&mut self, path: PathBuf, original: Self::Extra, _cx: &mut Context<Self>) {
+        self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.source_path = Some(path.clone());
+        self.path = Some(path);
+        if original.is_some() { self.original = original; }
+    }
+
+    fn save_failed(&mut self, e: &str, _cx: &mut Context<Self>) {
+        self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into());
+    }
+}
+
+/// A file read and parsed: what [`MdView`] opens, made on any thread.
+pub(crate) struct MdFile { path: PathBuf, read: Result<(Document, Vec<u8>, FileFingerprint), String> }
+
+impl MdFile {
+    pub(crate) fn read(path: &std::path::Path) -> Self { MdFile { path: path.into(), read: read_markdown(path).map_err(|e| e.to_string()) } }
+}
+
+fn blank_title() -> String { crate::settings::tr("未命名.md", "Untitled.md").to_string() }
+
+impl MdView {
+    pub(crate) fn from_file(file: MdFile, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        match file.read {
+            Ok((doc, bytes, fingerprint)) => {
+                let title = file.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank_title);
+                let mut v = Self::build(doc, Some(file.path), title, window, cx);
+                v.saver = Saver::opened(Some(fingerprint));
+                v.open_source(std::str::from_utf8(&bytes).unwrap_or_default(),window,cx);
+                v.original = Some((bytes, v.fingerprint(cx)));
+                v
+            }
+            Err(e) => {
+                let mut v = Self::build(Document::default(), None, blank_title(), window, cx);
+                v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
+                v
+            }
+        }
+    }
 }
 
 impl DocView for MdView {
     const FAMILY: Family = Family::Markdown;
-    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.raw_edit.is_some() }
+    fn modal_open(&self, _cx: &App) -> bool { self.saver.pending||self.raw_edit.is_some() }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let blank = || crate::settings::tr("未命名.md", "Untitled.md").to_string();
+        let blank = blank_title;
         match open {
-            DocOpen::File(p) => match read_markdown(p) {
-                Ok((doc, bytes, fingerprint)) => {
-                    let mut v = Self::build(doc, Some(p.clone()), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank), window, cx);
-                    v.save_fingerprint = Some(fingerprint);
-                    v.open_source(std::str::from_utf8(&bytes).unwrap_or_default(),window,cx);
-                    v.original = Some((bytes, v.fingerprint(cx)));
-                    v
-                }
-                Err(e) => {
-                    let mut v = Self::build(Document::default(), None, blank(), window, cx);
-                    v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
-                    v
-                }
-            },
+            DocOpen::File(p) => Self::from_file(MdFile::read(p), window, cx),
             DocOpen::Backup(meta, bytes) => {
                 if meta.kind=="md-recovery" && let Ok((doc,source,source_path))=read_recovery(bytes) {
                     let mut v=Self::build(doc,None,meta.title.clone(),window,cx);
@@ -311,11 +350,13 @@ impl DocView for MdView {
     }
 
     fn dirty(&self, _cx: &App) -> bool {
-        self.dirty
+        self.dirty || self.saver.unsaved()
     }
 
+    fn saver(&self) -> Option<&Saver> { Some(&self.saver) }
+
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_pending {return;}
+        if self.saver.pending || !as_copy && self.saver.again() {return;}
         if !as_copy && let Some(p) = self.path.clone() {
             return crate::compatibility::request(self,p,window,cx);
         }
@@ -342,14 +383,24 @@ impl DocView for MdView {
         Some(crate::ribbon::render(&ribbon(), self, window, cx))
     }
 
-    fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>> {
-        let document=if let Some((id,field,_))=&self.raw_edit {
-            let mut core=crate::editor::core::Core::new(self.editor.read(cx).core.doc.clone());
-            if !core.replace_markdown_source(*id,&field.read(cx).text) {return None;}
-            crate::docxml::serialize(&core.doc)
-        } else {self.fingerprint(cx)};
-        let source=self.source.as_ref().map(|s|s.read(cx).text.clone()).or_else(||self.original.as_ref().filter(|(_,f)|*f==document).and_then(|(b,_)|String::from_utf8(b.clone()).ok()));
-        md_recovery_snapshot(document,source,self.source_path.clone())
+    fn ribbon_look(&mut self) -> Option<crate::ribbon::Look> { Some(ribbon().look(self)) }
+
+    fn backup_snapshot(&self, cx: &App) -> Option<crate::office::Snapshot> {
+        let mut doc=self.editor.read(cx).core.doc.clone();
+        let raw=self.raw_edit.as_ref().map(|(id,field,_)|(*id,field.read(cx).text.clone()));
+        let source=self.source.as_ref().map(|s|s.read(cx).text.clone());
+        let original=if source.is_none() {self.original.clone()} else {None};
+        let source_path=self.source_path.clone();
+        Some(Box::new(move|| {
+            if let Some((id,text))=raw {
+                let mut core=crate::editor::core::Core::new(doc);
+                if !core.replace_markdown_source(id,&text) {return None;}
+                doc=core.doc;
+            }
+            let document=crate::docxml::serialize(&doc);
+            let source=source.or_else(||original.filter(|(_,f)|*f==document).and_then(|(b,_)|String::from_utf8(b).ok()));
+            md_recovery_snapshot(document,source,source_path)
+        }))
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -357,8 +408,9 @@ impl DocView for MdView {
     }
 
     fn status_items(&self, cx: &App) -> Vec<SharedString> {
-        let doc = &self.editor.read(cx).core.doc;
-        let words = crate::docinfo::blocks_word_count(&doc.blocks);
+        let core = &self.editor.read(cx).core;
+        let words = self.words.get().filter(|(at,_)|*at==core.generation).map(|(_,n)|n).unwrap_or_else(||crate::docinfo::blocks_word_count(&core.doc.blocks));
+        self.words.set(Some((core.generation,words)));
         let mut v: Vec<SharedString> = self.note.iter().cloned().collect();
         v.push(crate::localized_format!("字数: {}", "Words: {}", words).into());
         v
@@ -468,7 +520,9 @@ fn markdown_visual_blocks(source:&str,source_path:Option<&std::path::Path>)->Vec
     blocks
 }
 
-fn ribbon() -> Ribbon<MdView> {
+fn ribbon() -> std::rc::Rc<Ribbon<MdView>> { crate::ribbon::shared(build_ribbon) }
+
+fn build_ribbon() -> Ribbon<MdView> {
     use crate::editor::keymap as k;
     let home = tab("md-home", "开始", "Home", vec![
         group("剪贴板", "Clipboard", "clipboard_paste", vec![
@@ -531,6 +585,81 @@ mod tests {
     fn markdown_menu_excludes_lossy_blocks() {
         for k in [SlashKind::Countdown, SlashKind::Reminder, SlashKind::Button, SlashKind::Grid, SlashKind::Callout] { assert!(!k.markdown()); }
         for k in [SlashKind::Table, SlashKind::Code, SlashKind::Todo, SlashKind::Image] { assert!(k.markdown()); }
+    }
+
+    impl super::MdView {
+        /// Types `text` at the end, in the source or on the visual page.
+        pub(crate) fn append_for_test(&mut self,text:&str,window:&mut gpui::Window,cx:&mut gpui::Context<Self>) {
+            if let Some(f)=self.source.clone() { f.update(cx,|f,cx| { let all=format!("{}\n{text}\n",f.text); f.set_text(&all,cx); cx.emit(crate::input::TextFieldEvent::Changed); }); return; }
+            self.editor.update(cx,|e,cx| { e.core.checkpoint(crate::editor::core::EditKind::Other); e.core.doc.blocks.push(crate::model::Block::text(text)); e.core.dirty=true; e.changed(window,cx); });
+        }
+        pub(crate) fn switch_for_test(&mut self,window:&mut gpui::Window,cx:&mut gpui::Context<Self>) { self.toggle_source(window,cx); }
+    }
+
+    #[gpui::test]
+    fn source_history_keeps_changes_and_brings_back_every_version(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocOpen,DocView};
+        let path=std::env::temp_dir().join(format!("pureoffice-md-undo-{}.md",uuid::Uuid::new_v4()));
+        std::fs::write(&path,"# 标题\n\n正文 👍 text\n").unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|super::MdView::open(&DocOpen::File(path.clone()),window,cx));
+        let field=view.read_with(cx,|v,_|v.source.clone().unwrap());
+        let text=|cx:&mut gpui::VisualTestContext|field.read_with(cx,|f,_|f.text.clone());
+        let mut versions=vec![text(cx)];
+        for i in 0..130 {
+            let last=versions.last().unwrap();
+            let at=|n:usize|last.floor_char_boundary(n%(last.len()+1));
+            let (a,b)=(at(i*37),at(i*37+i%5));
+            field.update(cx,|f,cx|f.replace_range(a.min(b)..a.max(b),["字","","ab\n","👍","标题"][i%5],cx));
+            cx.run_until_parked();
+            if text(cx)!=*last {versions.push(text(cx));}
+        }
+        for redo in [false,true,false] {
+            let mut kept:Vec<_>=versions[versions.len()-101..].to_vec();
+            if !redo {kept.reverse();}
+            for want in &kept[1..] {
+                view.update(cx,|v,cx|v.source_history(redo,cx));
+                assert_eq!(text(cx),*want);
+            }
+            view.update(cx,|v,cx|v.source_history(redo,cx));
+            assert_eq!(text(cx),*kept.last().unwrap(),"a hundred steps and no more");
+        }
+        // A new edit after an undo ends the versions that came after it.
+        field.update(cx,|f,cx|f.replace_range(0..0,"x",cx));cx.run_until_parked();
+        view.update(cx,|v,cx|v.source_history(true,cx));
+        assert!(text(cx).starts_with('x'));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The recovery copy holds what is on screen when it is taken: the open
+    /// source, the block whose source is being edited, or the file as read
+    /// while the document still says the same.
+    #[gpui::test]
+    fn recovery_copies_hold_the_page_the_source_and_the_open_block(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocOpen,DocView};
+        let path=std::env::temp_dir().join(format!("pureoffice-md-copy-{}.md",uuid::Uuid::new_v4()));
+        let file="# 标题\r\n\r\n正文\r\n";std::fs::write(&path,file).unwrap();
+        let open=DocOpen::File(path.clone());
+        let (view,cx)=cx.add_window_view(|w,cx|super::MdView::open(&open,w,cx));
+        std::fs::remove_file(&path).unwrap();
+        let taken=|cx:&mut gpui::VisualTestContext| {
+            let build=view.read_with(cx,|v,cx|v.backup_snapshot(cx).unwrap());
+            // Later changes are not in it.
+            let kept=view.read_with(cx,|v,cx|v.editor.read(cx).core.doc.clone());
+            view.update(cx,|v,cx|v.editor.update(cx,|e,_|e.core.doc.blocks.push(crate::model::Block::text("later"))));
+            let (doc,source,base)=read_recovery(&std::thread::spawn(build).join().unwrap().unwrap()).unwrap();
+            view.update(cx,|v,cx|v.editor.update(cx,|e,_|e.core.doc=kept));
+            assert_eq!(base.as_ref(),Some(&path));
+            (crate::markdown::raw_source(doc.blocks.last().unwrap()).unwrap_or_else(||doc.blocks.last().unwrap().text.text.clone()),source)
+        };
+        assert_eq!(taken(cx),("正文".into(),Some(file.into())));
+        view.update(cx,|v,cx|v.source.as_ref().unwrap().clone().update(cx,|f,cx|f.set_text("# 改过",cx)));
+        assert_eq!(taken(cx).1.as_deref(),Some("# 改过"));
+        view.update(cx,|v,_|v.source=None);
+        assert_eq!(taken(cx),("正文".into(),Some(file.into())),"unchanged: the file as it was read");
+        let id=view.update(cx,|v,cx|v.editor.update(cx,|e,_|{let b=crate::markdown::source_block("<b>原样</b>");let id=b.id;e.core.doc.blocks.push(b);id}));
+        assert_eq!(taken(cx),("<b>原样</b>".into(),None));
+        view.update_in(cx,|v,w,cx|{v.open_raw(id,w,cx);v.raw_edit.as_ref().unwrap().1.clone().update(cx,|f,cx|f.set_text("<i>还没应用</i>",cx));});
+        assert_eq!(taken(cx),("<i>还没应用</i>".into(),None));
     }
 
     /// Everything typed in the source shows the first time it is switched to the visual page, and

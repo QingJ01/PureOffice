@@ -32,31 +32,6 @@ pub fn fit_page(pane: (f32, f32), page: (f32, f32)) -> f32 {
 
 pub fn next_zoom(current:f32,rendered:f32,delta:f32) -> f32 {let current=if current>0. {current} else {rendered/BASE_SCALE}; ((current+delta)*100.).round().clamp(25.,200.)/100.}
 
-/// The block a placement came from.
-pub fn find_block(doc: &crate::model::Document, id: BlockId) -> Option<&Block> {
-    fn walk(blocks: &[Block], id: BlockId) -> Option<&Block> {
-        for b in blocks {
-            if b.id == id {
-                return Some(b);
-            }
-            if let Some(found) = walk(&b.children, id) {
-                return Some(found);
-            }
-            if let BlockKind::Table(t) = &b.kind {
-                for row in &t.rows {
-                    for cell in row {
-                        if let Some(found) = walk(&cell.blocks, id) {
-                            return Some(found);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-    walk(&doc.blocks, id)
-}
-
 /// The editor's text spec for a writer style; run colours/weights inside the
 /// paragraph come from `build_runs` (which reads the `Marks`).
 pub fn spec_for(style: &RunStyle, zoom: f32) -> TextSpec {
@@ -111,16 +86,24 @@ pub fn slice_rich(rt: &RichText, range: std::ops::Range<usize>) -> RichText {
 }
 
 pub(super) fn measure_inline(rt:&RichText,style:&RunStyle,width:f32,window:&mut Window)->Vec<Line> {
-    layout::rich_lines(rt,style,width,&mut |text,marks,size| shape_metrics(text,marks,size,style,window))
+    layout::rich_lines(rt,style,width,&mut |text,marks,size| shape_metrics(text,marks,size,style,window.text_system()))
 }
 
-fn shape_metrics(text:&str,marks:&crate::model::Marks,size:f32,style:&RunStyle,window:&mut Window)->(f32,f32,f32) {
+fn shape_metrics(text:&str,marks:&crate::model::Marks,size:f32,style:&RunStyle,system:&gpui::WindowTextSystem)->(f32,f32,f32) {
     // 双行合一: half-size text in two rows, so half the half-size advance.
     let combine=marks.ext.as_deref().is_some_and(|e|e.combine);let size=if combine {size*0.5} else {size};
-    let mut rich=RichText::default();rich.push(text,marks.clone());let spec=spec_for(&RunStyle {size,..*style},1.);let runs=build_runs(&rich,&spec,None,None);let s=window.text_system().shape_line(text.to_string().into(),px(size),&runs,None);
+    let mut rich=RichText::default();rich.push(text,marks.clone());let spec=spec_for(&RunStyle {size,..*style},1.);let runs=build_runs(&rich,&spec,None,None);let s=system.shape_line(text.to_string().into(),px(size),&runs,None);
     // 字符间距 after every character.
     let gap=letter_gap(marks)*unicode_segmentation::UnicodeSegmentation::graphemes(text,true).count() as f32;
     (f32::from(s.width)*if combine {0.5} else {1.}+gap,f32::from(s.ascent),f32::from(s.descent))
+}
+
+/// Text `size` px large at `zoom`, as wide as `shape_metrics` measured it: the
+/// system font spaces small letters wider, so lines shaped at the size they
+/// are shown in would not end where they were broken.
+fn shape_zoomed(text: SharedString, size: f32, zoom: f32, runs: &[TextRun], system: &gpui::WindowTextSystem) -> ShapedLine {
+    let zoom = zoom.max(0.01);
+    system.shape_line(text, px(size / zoom), runs, None).scaled(zoom)
 }
 
 /// Room each 带圈字符 takes beyond its glyph, as a share of the font size.
@@ -146,7 +129,7 @@ pub(super) fn combine_split(s: &str) -> usize { let n = s.chars().count(); s.cha
 /// the same stops out).
 pub(super) fn measure_tabbed(b:&Block,style:&RunStyle,width:f32,window:&mut Window)->Vec<Line> {
     let (o0,o1)=layout::tab_origins(b,style);let stops=b.ext.as_ref().map(|e|e.tabs.clone()).unwrap_or_default();
-    layout::rich_lines_tabbed(&b.text,style,width,Some((&stops,o0,o1)),&mut |text,marks,size| shape_metrics(text,marks,size,style,window))
+    layout::rich_lines_tabbed(&b.text,style,width,Some((&stops,o0,o1)),&mut |text,marks,size| shape_metrics(text,marks,size,style,window.text_system()))
 }
 
 fn highlight_rects(runs:&[TextRun],origin:Point<Pixels>,height:Pixels,x_for:impl Fn(usize)->Pixels)->Vec<(Bounds<Pixels>,Hsla)> {
@@ -174,6 +157,8 @@ pub struct LineHit {
     /// End of the line's bytes (the caret may sit on it).
     pub end: usize,
     pub bounds: Bounds<Pixels>,
+    /// A column of 竖排文字: the stops go down.
+    pub down: bool,
     dx: Pixels,
     stops: Vec<(usize,Pixels)>,
 }
@@ -188,9 +173,29 @@ fn line_dx(align:crate::model::Align,width:Pixels,total:Pixels,extra:Pixels)->Pi
 }
 
 impl LineHit {
+    /// A column, or a line with nothing between its ends, from the places of its stops.
+    pub fn new(block:BlockId,(start,end):(usize,usize),bounds:Bounds<Pixels>,down:bool,stops:Vec<(usize,Pixels)>)->Self {LineHit {block,start,end,bounds,down,dx:px(0.),stops}}
+
     /// The caret offset in the block for a click at `x`.
-    pub fn offset_at(&self, x: Pixels) -> usize {
-        let x=x-self.bounds.left()-self.dx;let mut best=(0,px(f32::INFINITY));
+    pub fn offset_at(&self, x: Pixels) -> usize { self.nearest(x-self.bounds.left()-self.dx) }
+
+    /// The caret offset for a click at `p`.
+    pub fn offset_near(&self, p: Point<Pixels>) -> usize { if self.down {self.nearest(p.y-self.bounds.top())} else {self.offset_at(p.x)} }
+
+    /// Where the character under `p` begins.
+    pub fn under(&self, p: Point<Pixels>) -> usize {
+        let at=if self.down {p.y-self.bounds.top()} else {p.x-self.bounds.left()-self.dx};
+        self.start+self.stops.iter().rfind(|(_,pos)|*pos<=at).or(self.stops.first()).map_or(0,|s|s.0)
+    }
+
+    /// The caret's place, without a width along the text.
+    pub fn caret(&self, offset: usize) -> Bounds<Pixels> {
+        let (b,at)=(self.bounds,self.x_at(offset));
+        if self.down {Bounds::new(point(b.left(),b.top()+at),size(b.size.width,px(0.)))} else {Bounds::new(point(b.left()+at,b.top()),size(px(0.),b.size.height))}
+    }
+
+    fn nearest(&self, x: Pixels) -> usize {
+        let mut best=(0,px(f32::INFINITY));
         for &(offset,pos) in &self.stops {let distance=(x-pos).abs();if distance<best.1||distance==best.1&&x>=pos&&offset>best.0 {best=(offset,distance);}}
         (self.start+best.0).min(self.end)
     }
@@ -360,8 +365,8 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     // piece, note markers (task-30) become a superscript label piece.
     let mut pieces: Vec<(Seg, Option<(String, u32)>)> = vec![];
     {
-        let mut no = view.eq_nos.get(&block.id).copied().unwrap_or(0);
-        let mut foot_no = view.note_nos.get(&block.id).copied().unwrap_or(1);
+        let mut no = view.pages.eq_nos.get(&block.id).copied().unwrap_or(0);
+        let mut foot_no = view.pages.note_nos.get(&block.id).copied().unwrap_or(1);
         for seg in raw {
             // (rel ix in seg.rich, eq src | note label) — byte order.
             let mut objs: Vec<(usize, Result<String, String>)> = equations::eq_spans(&seg.rich).into_iter().map(|(ix, src)| (ix, Ok(src))).collect();
@@ -483,8 +488,9 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     // 首行缩进 shifts only the first line of the paragraph; 首字下沉 its first rows.
     let cap_inset = layout::drop_cap(block, &style).filter(|_| !placed.continued).filter(|g| placed.lines.iter().take(g.lines).any(|l| l.start == line.start)).map_or(0., |g| g.w);
     let extra = px(((if first { placed.indent_first } else { 0. }) + cap_inset) * zoom);
-    let selection = view.selection_in(block.id, line);
-    let caret = view.caret_in(block.id, line);
+    let again = placed.again;
+    let selection = view.selection_in(block.id, line).filter(|_| !again);
+    let caret = view.caret_in(block.id, line).filter(|_| !again);
     let align = if tabbed { crate::model::Align::Left } else { placed.align };
     let leader_ink = Theme::text();
     let hit = view.line_hits.clone();
@@ -514,7 +520,7 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                     eqs.push(geom);
                     continue;
                 }
-                let shaped = window.text_system().shape_line(text.clone(), px(spec.size), runs, None);
+                let shaped = shape_zoomed(text.clone(), spec.size, zoom, runs, window.text_system());
                 x += pre[k];
                 x += shaped.width;
                 shaped_segs.push((x - shaped.width, PaintedSeg::Text(shaped), seg.rel_start));
@@ -550,7 +556,7 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
             }
             let pilcrow = pilcrow_runs.as_ref().map(|runs| window.text_system().shape_line("\u{b6}".into(), px(11. * zoom), runs, None));
             let mut stops=vec![];for ((seg,..),(x,shaped,_)) in segments.iter().zip(&shaped_segs) {let local=match shaped {PaintedSeg::Text(s)=>caret_stops(&source_text[seg.rel_start..seg.rel_end],&s.text,s.width,|i|s.x_for_index(i)),PaintedSeg::Eq(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(eqs[*j].adv))],PaintedSeg::Tab(w,_)=>vec![(0,px(0.)),(1,*w)]};for (off,pos) in local {stops.push((seg.rel_start+off,*x+pos));}}stops.dedup_by_key(|(i,_)|*i);
-            let geometry=LineHit {block:block_id,start,end:line_end,bounds,dx:line_dx(align,bounds.size.width,total_w,extra),stops};hit.borrow_mut().push(geometry.clone());
+            let geometry=LineHit {block:block_id,start,end:line_end,bounds,down:false,dx:line_dx(align,bounds.size.width,total_w,extra),stops};if !again {hit.borrow_mut().push(geometry.clone());}
             Painted { segs: shaped_segs, eqs, total_w, selection, caret, pilcrow,hit:geometry }
         },
         move |bounds, painted, window, cx| {
@@ -588,13 +594,13 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let x0 = bounds.left() + dx + *x;
                 let h = shaped.ascent + shaped.descent;
                 let size_i = sizes.get(i).copied().unwrap_or(style.size * zoom);
-                let extra = |s: &SharedString, size: f32, window: &mut Window| base_runs[i].clone().map(|r| window.text_system().shape_line(s.clone(), px(size), &[TextRun { len: s.len(), background_color: None, underline: None, strikethrough: None, ..r }], None));
+                let extra = |s: &SharedString, size: f32, window: &mut Window| base_runs[i].clone().map(|r| shape_zoomed(s.clone(), size, zoom, &[TextRun { len: s.len(), background_color: None, underline: None, strikethrough: None, ..r }], window.text_system()));
                 match &decos[i] {
                     // 双行合一: the first row above the line's middle, the second below.
                     Deco::Combine(bottom, bruns) => {
                         let mid = bounds.top() + lh / 2.;
                         let _ = shaped.paint(point(x0, mid - h), h, window, cx);
-                        let b = window.text_system().shape_line(bottom.clone(), px(size_i), bruns, None);
+                        let b = shape_zoomed(bottom.clone(), size_i, zoom, bruns, window.text_system());
                         let _ = b.paint(point(x0, mid), b.ascent + b.descent, window, cx);
                     }
                     _ => { let _ = shaped.paint(point(x0, top), h, window, cx); }
@@ -702,50 +708,133 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
 
 /// A table cell's content: text plus inline 公式 (`U+FFFC` runs). A cell that is
 /// just one formula renders it at the cell's size; a formula in mixed text gets
-/// its own row (flex-wrap), so it is never clipped mid-glyph.
-fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32,header:bool,ink:Option<u32>) -> AnyElement {
+/// its own row (flex-wrap), so it is never clipped mid-glyph. `cut` is what a
+/// page has of a cell that is on more than one.
+#[allow(clippy::too_many_arguments)]
+fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, (width, height): (f32, f32), cut: Option<Seen>, zoom: f32,header:bool,ink:Option<u32>, cx: &mut Context<WriterView>) -> AnyElement {
     // 竖排: the cell's text down in columns (`width`/`height` are zoomed).
-    if cell.vertical { return super::vertical::element(&super::vertical::cell_paras(cell, &view.note_nos, header, ink), (width / zoom.max(0.01) - 10.).max(8.), (height / zoom.max(0.01) - 4.).max(8.), zoom); }
-    let mut col = div().flex().flex_col().gap(px(layout::CELL_RICH_GAP * zoom)).w_full();
-    for b in &cell.blocks {
-        let spans: Vec<(std::ops::Range<usize>, Option<String>)> = b
-            .text
-            .spans()
-            .map(|(r, m)| {
-                let src = layout::cell_equation_source(m).map(str::to_owned);
-                (r, src)
-            })
-            .collect();
-        let formulas = spans.iter().filter(|(_, s)| s.is_some()).count();
-        if formulas==0&&let Some(lines)=view.pages.inlines.get(&b.id) {let mut p=placed.clone();p.style=layout::run_style(&b.kind,0);p.style.bold|=header;p.style.ink=ink;p.align=b.align;for (i,l) in lines.iter().enumerate() {col=col.child(paint_line(view,b,l,&p,i==0,i+1==lines.len(),zoom));}continue;}
-        let has_text = spans.iter().any(|(r, s)| s.is_none() && !b.text.text[r.clone()].trim().is_empty());
-        if formulas == 1 && !has_text
-            && let Some((_, Some(src))) = spans.iter().find(|(_, s)| s.is_some())
-        {
-            let display = crate::editor::math::is_block(src);
-            let h = if display { height.max(28. * zoom) } else { (layout::BODY_LINE) * zoom };
-            // A block formula's box spans the whole row; inside a cell we lay
-            // it out as an inline box (natural width) so it can be shrunk to
-            // the cell's width instead of overflowing it.
-            let src = if display { cell_eq_source(src) } else { src.clone() };
-            col = col.child(eq_canvas(src, width, h, display, zoom));
-            continue;
+    if layout::goes_down(cell) { return super::vertical::cell_element(view, cell, (header, ink), ((width / zoom.max(0.01) - 10.).max(8.), (height / zoom.max(0.01) - 4.).max(8.)), zoom, placed.again); }
+    let mut col = div().flex().flex_col().flex_none().gap(px(layout::CELL_RICH_GAP * zoom)).w_full();
+    let parts = layout::cell_parts(cell, height / zoom.max(0.01), &view.pages.inlines, &view.pages.table_rows);
+    // From the top of the first one, with the room its frames have above it. In a
+    // cut cell everything stands where it would in the whole one.
+    let top = parts.first().map_or(0., |p| p.y - p.above());
+    if let Some(seen) = cut { col = col.mt(px((top - 2. - seen.from.max(0.)) * zoom)); }
+    let text_w = width / zoom.max(0.01) - layout::CELL_PAD;
+    for f in layout::cell_frames(&parts, text_w) { col = col.relative().children(frame_el(view, &f, (0., -top), zoom)); }
+    // What ends above the next one keeps its frames' room there.
+    let mut bottom = top;
+    for part in parts {
+        let above = part.y - bottom;
+        bottom = part.y + part.h + layout::CELL_RICH_GAP;
+        for (i, el) in cell_part(view, placed, part, (width, height), cut, zoom, header, ink, cx).into_iter().enumerate() {
+            col = col.child(if i == 0 && above > 0.01 { div().flex_none().w_full().pt(px(above * zoom)).child(el).into_any_element() } else { el });
         }
-        let mut row = div().flex().flex_wrap().items_center().w_full();
-        for (range, src) in &spans {
-            match src {
-                Some(src) => row = row.child(eq_canvas(src.clone(), width, (layout::BODY_LINE) * zoom, false, zoom)),
-                None => {
-                    let slice = &b.text.text[range.clone()];
-                    if !slice.is_empty() {
-                        row = row.child(slice.to_string());
-                    }
+    }
+    col.into_any_element()
+}
+
+/// A paragraph of a cell line by line, or the table or box it is.
+#[allow(clippy::too_many_arguments)]
+fn cell_part(view: &WriterView, placed: &Placed, part: layout::CellPart, (width, height): (f32, f32), cut: Option<Seen>, zoom: f32, header: bool, ink: Option<u32>, cx: &mut Context<WriterView>) -> Vec<AnyElement> {
+    let gone = |h: f32| div().flex_none().h(px(h * zoom)).into_any_element();
+    if let Some(seen) = cut && !seen.has(part.y, part.h) { return vec![gone(part.h)] }
+    let boxes: Vec<(f32, f32)> = if cut.is_some() { part.boxes().collect() } else { vec![] };
+    let (y, tall) = (part.y, part.h);
+    let layout::CellPara { block: b, mut style, mut marker, right, .. } = part.para;
+    // The marker stays with the first line.
+    if let Some((seen, (y, h))) = cut.zip(boxes.first()) && !seen.has(*y, *h) { marker = None; }
+    (style.bold, style.ink) = (style.bold | header, ink.or(style.ink));
+    // Lists: every line past the marker, which stands before the first.
+    let room = style.indent + style.marker;
+    let width = width - (room + right) * zoom;
+    let mut line = |el: AnyElement| if room == 0. && right == 0. { el } else { div().flex().items_start().w_full().pl(px(style.indent * zoom)).pr(px(right * zoom)).child(marker_el(marker.take(), &style, zoom)).child(div().flex_1().min_w_0().child(el)).into_any_element() };
+    if let BlockKind::Table(t) = &b.kind {
+        let rows = view.pages.table_rows.get(&b.id).cloned().unwrap_or_default();
+        let table = div().relative().w_full().h(px(rows.iter().sum::<f32>() * zoom)).children(table_cells(view, b, t, placed, &rows, cut.map_or(Seen::ALL, |s| s.below(y)), (width - layout::CELL_PAD * zoom).max(8.), zoom, cx));
+        return vec![line(div().pb(px(layout::CELL_TABLE_GAP * zoom)).child(table).into_any_element())];
+    }
+    if layout::is_box(&b.kind) {
+        let p = Placed { id: b.id, style, h: tall, x: 0., align: b.align, lines: vec![], part: None, ..placed.clone() };
+        let el = paint_atomic(view, b, &p, (width / zoom.max(0.01) - layout::CELL_PAD).max(8.), zoom, cx);
+        return vec![line(div().flex_none().w_full().h(px(tall * zoom)).child(el).into_any_element())];
+    }
+    let spans: Vec<(std::ops::Range<usize>, Option<String>)> = b.text.spans().map(|(r, m)| (r, layout::cell_equation_source(m).map(str::to_owned))).collect();
+    let formulas = spans.iter().filter(|(_, s)| s.is_some()).count();
+    if formulas == 0 && let Some(lines) = view.pages.inlines.get(&b.id) {
+        let p = Placed { style, align: b.align, ..placed.clone() };
+        return lines.iter().enumerate().map(|(i, l)| match cut.zip(boxes.get(i)) {
+            Some((seen, (y, h))) if !seen.has(*y, *h) => gone(*h),
+            _ => line(paint_line(view, b, l, &p, i == 0, i + 1 == lines.len(), zoom)),
+        }).collect();
+    }
+    let has_text = spans.iter().any(|(r, s)| s.is_none() && !b.text.text[r.clone()].trim().is_empty());
+    if formulas == 1 && !has_text
+        && let Some((_, Some(src))) = spans.iter().find(|(_, s)| s.is_some())
+    {
+        let display = crate::editor::math::is_block(src);
+        let h = if cut.is_some() { tall * zoom } else if display { height.max(28. * zoom) } else { (layout::BODY_LINE) * zoom };
+        // A block formula's box spans the whole row; inside a cell we lay
+        // it out as an inline box (natural width) so it can be shrunk to
+        // the cell's width instead of overflowing it.
+        let src = if display { cell_eq_source(src) } else { src.clone() };
+        return vec![line(div().relative().w_full().child(eq_canvas(src, width, h, display, zoom)).child(ends(view, b, placed.again)).into_any_element())];
+    }
+    let mut row = div().relative().flex().flex_wrap().items_center().w_full().child(ends(view, b, placed.again));
+    for (range, src) in &spans {
+        match src {
+            Some(src) => row = row.child(eq_canvas(src.clone(), width, (layout::BODY_LINE) * zoom, false, zoom)),
+            None => {
+                let slice = &b.text.text[range.clone()];
+                if !slice.is_empty() {
+                    row = row.child(slice.to_string());
                 }
             }
         }
-        col = col.child(row);
     }
-    col.into_any_element()
+    vec![line(row.into_any_element())]
+}
+
+/// A paragraph with formulas in a cell has a place for the caret at its start and end.
+fn ends(view: &WriterView, b: &Block, again: bool) -> AnyElement {
+    let (hits, id, len, head) = (view.line_hits.clone(), b.id, b.text.len(), view.core.sel.head);
+    canvas(
+        move |bounds, _, _| {
+            let hit = LineHit::new(id, (0, len), bounds, false, vec![(0, px(0.)), (len, bounds.size.width - px(1.5))]);
+            let caret = (head.block == id && !again).then(|| hit.caret(head.offset));
+            if !again { hits.borrow_mut().push(hit); }
+            caret
+        },
+        |_, caret, window, _| if let Some(c) = caret { window.paint_quad(fill(Bounds::new(c.origin, size(px(1.5), c.size.height)), Theme::caret()).corner_radii(px(1.))); },
+    ).absolute().inset_0().into_any_element()
+}
+
+/// A 引用's bar or a 高亮块's field and icon, `at` this place in what it is put into.
+fn frame_el(view: &WriterView, f: &layout::Drawn, (x, y): (f32, f32), zoom: f32) -> Vec<AnyElement> {
+    let at = |x0: f32, y0: f32| div().absolute().left(px((x + x0) * zoom)).top(px((y + y0) * zoom));
+    let Some(block) = view.core.block(f.id) else { return vec![] };
+    let BlockKind::Callout { emoji, bg, border, .. } = &block.kind else { return vec![at(f.x, f.y).w(px(layout::QUOTE_BAR * zoom)).h(px(f.h * zoom)).rounded(px(zoom)).bg(Theme::quote_bar()).into_any_element()] };
+    let (bg, border) = callout_colors(bg.as_ref(), border.as_ref());
+    let mut out = vec![at(f.x, f.y).w(px(f.w * zoom)).h(px(f.h * zoom)).rounded(px(3. * zoom)).border_1().border_color(border).bg(bg).into_any_element()];
+    if let Some(icon) = f.icon { out.push(at(f.x + layout::ICON.0, icon).text_size(px(layout::ICON.1 * zoom)).line_height(px(layout::BODY_LINE * zoom)).whitespace_nowrap().child(emoji.clone()).into_any_element()); }
+    out
+}
+
+/// A 高亮块's fill and edge, those of a new one if it has none.
+pub(super) fn callout_colors(bg: Option<&crate::model::ColorName>, border: Option<&crate::model::ColorName>) -> (Hsla, Hsla) {
+    (bg.and_then(|c| theme::callout_bg(&c.0)).unwrap_or(theme::c(craft::O50)), border.and_then(|c| theme::callout_border(&c.0)).unwrap_or(theme::c(craft::O200)))
+}
+
+/// The room before a list item's lines, with the marker in it on the first.
+fn marker_el(marker: Option<String>, style: &RunStyle, zoom: f32) -> Div {
+    div()
+        .flex_none()
+        .w(px(style.marker * zoom))
+        .whitespace_nowrap()
+        .text_size(px(style.size * zoom))
+        .line_height(px(style.line * zoom))
+        .text_color(spec_for(style, zoom).color)
+        .children(marker)
 }
 
 /// Strip a `\begin{equation}…\end{equation}` (or split/align/…) wrapper so a
@@ -826,81 +915,121 @@ fn eq_canvas(src: String, width: f32, h: f32, _display: bool, zoom: f32) -> AnyE
     .into_any_element()
 }
 
+/// What is drawn of a table: from `from` down to `to`, moved down by `shift`.
+#[derive(Clone, Copy)]
+pub(super) struct Seen { pub from: f32, pub to: f32, pub shift: f32 }
+
+impl Seen {
+    pub const ALL: Seen = Seen { from: 0., to: f32::INFINITY, shift: 0. };
+
+    /// Whether something `h` tall is in it, not only by what rounding leaves.
+    pub fn has(&self, y: f32, h: f32) -> bool { y + h > self.from + 2. && y < self.to - 2. }
+
+    /// The same for what is `y` down in it.
+    pub fn below(&self, y: f32) -> Seen { Seen { from: self.from - y, to: self.to - y, shift: 0. } }
+}
+
+/// A table `avail` (zoomed) px wide; the ones in its cells are drawn the same way.
+fn table_el(view: &WriterView, block: &Block, t: &crate::model::Table, placed: &Placed, avail: f32, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
+    let rows = view.pages.table_rows.get(&block.id).cloned().unwrap_or_else(|| t.rows.iter().map(|r| r.iter().filter(|c| !c.is_covered()).map(cell_height).fold(0., f32::max)).collect());
+    let table = div().relative().w_full();
+    let Some(part) = placed.part else { return table.h(px(rows.iter().sum::<f32>() * zoom)).children(table_cells(view, block, t, placed, &rows, Seen::ALL, avail, zoom, cx)).into_any_element() };
+    let table = table.h(px((part.head + part.to - part.from) * zoom));
+    let again = Placed { again: true, ..placed.clone() };
+    let head = if part.head > 0. { table_cells(view, block, t, &again, &rows, Seen { from: 0., to: part.head, shift: 0. }, avail, zoom, cx) } else { vec![] };
+    table.children(table_cells(view, block, t, placed, &rows, Seen { from: part.from, to: part.to, shift: part.head - part.from }, avail, zoom, cx)).children(head).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_cells(view: &WriterView, block: &Block, t: &crate::model::Table, placed: &Placed, rows: &[f32], seen: Seen, avail: f32, zoom: f32, cx: &mut Context<WriterView>) -> Vec<AnyElement> {
+    let total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
+    let sel = view.cell_selection(block.id);
+    // Selected text shows itself, but for a paragraph with formulas in a cell.
+    let text_cell=(!view.core.sel.is_collapsed()&&view.core.sel.anchor.block==view.core.sel.head.block&&view.core.text_of(view.core.sel.head.block).is_some_and(|t|t.spans().any(|(_,m)|layout::cell_equation_source(m).is_some()))).then(||view.core.cell_of(view.core.sel.head.block)).flatten();
+    let look = block.ext.as_ref().and_then(|e| e.table.as_ref());
+    let edge = if pureoffice_core::table_style::is_plain(look) { transparent_black() } else { Theme::line_border() };
+    let (mut out, mut bottom) = (vec![], 0f32);
+    for (r, row) in t.rows.iter().enumerate() {
+        let top = bottom;
+        bottom += rows.get(r).copied().unwrap_or(0.);
+        if top >= seen.to { break }
+        let mut left = 0f32;
+        for (c, cell) in row.iter().enumerate() {
+            let x = left;
+            left += t.col_widths.get(c).copied().unwrap_or(0.);
+            if cell.is_covered() {
+                continue;
+            }
+            let tall: f32 = rows.iter().skip(r).take(cell.rowspan.max(1) as usize).sum();
+            if !seen.has(top, tall) { continue }
+            let span = cell.colspan.max(1) as usize;
+            let span_w: f32 = t.col_widths.iter().skip(c).take(span).sum();
+            let w = (avail * span_w / total).max(8.);
+            let (from, to) = (top.max(seen.from), (top + tall).min(seen.to));
+            // A cell that is on more than one page has on each what is there of it.
+            let cut = (from > top + 0.01 || to < top + tall - 0.01).then(|| seen.below(top));
+            let selected=!placed.again&&sel.map_or(text_cell==Some((block.id,r,c)),|(r0,c0,r1,c1)|r>=r0&&r<=r1&&c>=c0&&c<=c1);
+            // 表格样式 fills, borders and header ink; the cell's own colours win.
+            let styled = look.map(|l| pureoffice_core::table_style::cell_look(t, l, r, c));
+            let header = styled.map_or(r < t.header_rows || (t.header_col && c == 0), |s| s.bold);
+            let fill = layout::row_tint(t, r).or_else(|| cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0))).or_else(|| match styled { Some(s) => s.fill.map(|f| rgb(f).into()), None => header.then(Theme::table_header) });
+            let line = cell.border.as_ref().and_then(|n| theme::callout_border_swatch(&n.0)).or_else(|| styled.and_then(|s| s.border).map(|b| rgb(b).into())).unwrap_or(edge);
+            let content = cell_rich(view, placed, cell, (w, tall * zoom), cut, zoom, header, styled.and_then(|s| s.text), cx);
+            let hits = view.cell_hits.clone();
+            let (table_id, rr, cc, again) = (block.id, r, c, placed.again);
+            let last_col = c + span >= t.ncols();
+            out.push(
+                div()
+                    .absolute()
+                    .left(px(avail * x / total))
+                    .top(px((from + seen.shift) * zoom))
+                    .w(px(w))
+                    .h(px((to - from) * zoom))
+                    .border_1()
+                    .border_color(line)
+                    .flex()
+                    .flex_col()
+                    .map(|d| match cell.valign.as_deref().filter(|_| cut.is_none()) {
+                        Some("middle") | Some("center") => d.justify_center(),
+                        Some("bottom") => d.justify_end(),
+                        _ => d,
+                    })
+                    .when(header, |d| d.font_weight(FontWeight::BOLD))
+                    .when_some(fill, |d, c| d.bg(c))
+                    .when(selected, |d| d.bg(Theme::selection()))
+                    .px(px(5. * zoom))
+                    .py(px(2. * zoom))
+                    .overflow_hidden()
+                    .text_size(px(layout::BODY_SIZE * zoom))
+                    .line_height(px((layout::BODY_LINE - 4.) * zoom))
+                    .child(content)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| if !again { hits.borrow_mut().push(CellHit { table: table_id, row: rr, col: cc, bounds, last_col }) },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+    out
+}
+
 fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f32, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let w = content_w - placed.x;
     match &block.kind {
         BlockKind::Divider => div()
             .w_full()
             .h(px(placed.h * zoom))
+            .when_some(layout::block_tint(block), |d, tint| d.bg(tint))
             .flex()
             .items_center()
             .child(div().w_full().h(px(1.)).bg(Theme::line_border()))
             .into_any_element(),
-        BlockKind::Table(t) => {
-            let avail = (content_w - placed.x).max(20.) * zoom;
-            let total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
-            let sel = view.cell_selection(block.id);
-            let text_cell=(!view.core.sel.is_collapsed()&&view.core.sel.anchor.block==view.core.sel.head.block).then(||view.core.cell_of(view.core.sel.head.block)).flatten();
-            let look = block.ext.as_ref().and_then(|e| e.table.as_ref());
-            let mut table = div().w_full().flex().flex_col();
-            for (r, row) in t.rows.iter().enumerate() {
-                let mut tr = div().flex().w_full();
-                for (c, cell) in row.iter().enumerate() {
-                    if cell.is_covered() {
-                        continue;
-                    }
-                    let span = cell.colspan.max(1) as usize;
-                    let span_w: f32 = t.col_widths.iter().skip(c).take(span).sum();
-                    let w = (avail * span_w / total).max(8.);
-                    let h=view.pages.table_rows.get(&block.id).map(|rows|rows.iter().skip(r).take(cell.rowspan.max(1) as usize).sum::<f32>()).unwrap_or_else(||cell_height(cell))*zoom;
-                    let selected=sel.map_or(text_cell==Some((block.id,r,c)),|(r0,c0,r1,c1)|r>=r0&&r<=r1&&c>=c0&&c<=c1);
-                    // 表格样式 fills, borders and header ink; the cell's own colours win.
-                    let styled = look.map(|l| pureoffice_core::table_style::cell_look(t, l, r, c));
-                    let header = styled.map_or(r < t.header_rows || (t.header_col && c == 0), |s| s.bold);
-                    let fill = cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0)).or_else(|| match styled { Some(s) => s.fill.map(|f| rgb(f).into()), None => header.then(Theme::table_header) });
-                    let line = cell.border.as_ref().and_then(|n| theme::callout_border_swatch(&n.0)).or_else(|| styled.and_then(|s| s.border).map(|b| rgb(b).into())).unwrap_or_else(Theme::line_border);
-                    let content = cell_rich(view,placed,cell, w, h, zoom,header,styled.and_then(|s| s.text));
-                    let hits = view.cell_hits.clone();
-                    let (table_id, rr, cc) = (block.id, r, c);
-                    let last_col = c + span >= t.ncols();
-                    tr = tr.child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .w(px(w))
-                            .h(px(h))
-                            .border_1()
-                            .border_color(line)
-                            .flex()
-                            .flex_col()
-                            .map(|d| match cell.valign.as_deref() {
-                                Some("middle") | Some("center") => d.justify_center(),
-                                Some("bottom") => d.justify_end(),
-                                _ => d,
-                            })
-                            .when(header, |d| d.font_weight(FontWeight::BOLD))
-                            .when_some(fill, |d, c| d.bg(c))
-                            .when(selected, |d| d.bg(Theme::selection()))
-                            .px(px(5. * zoom))
-                            .py(px(2. * zoom))
-                            .overflow_hidden()
-                            .text_size(px(layout::BODY_SIZE * zoom))
-                            .line_height(px((layout::BODY_LINE - 4.) * zoom))
-                            .child(content)
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| hits.borrow_mut().push(CellHit { table: table_id, row: rr, col: cc, bounds, last_col }),
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            ),
-                    );
-                }
-                table = table.child(tr);
-            }
-            table.into_any_element()
-        }
+        BlockKind::Table(t) => table_el(view, block, t, placed, (content_w - placed.x).max(20.) * zoom, zoom, cx),
         // M4-image: the real bitmap through the shared picture cache.
         BlockKind::Image { .. } => images::image_el(view, block, placed, w, zoom, cx),
         BlockKind::Raw { tag, xml } if tag == pureoffice_core::index::TAG => view.index_el(xml, w, zoom),
@@ -1032,7 +1161,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                     }).absolute().top_0().left_0().size_full());
                     let (l, tp, r, bt) = shape.text_inset();
                     let mut inner = div().absolute().left(px(bw * l)).top(px(bh * tp)).right(px(bw * r)).bottom(px(bh * bt)).flex().flex_col().justify_center().px(px(6. * zoom)).overflow_hidden();
-                    if t.vertical {inner=inner.items_center().child(super::vertical::element(&super::vertical::box_paras(block,&view.note_nos,placed.style),(bw*(1.-l-r)/zoom-12.).max(8.),(placed.h*(1.-tp-bt)).max(8.),zoom));}
+                    if t.vertical {inner=inner.items_center().child(super::vertical::element(&super::vertical::box_paras(block,&view.pages.note_nos,placed.style),(bw*(1.-l-r)/zoom-12.).max(8.),(placed.h*(1.-tp-bt)).max(8.),zoom));}
                     else if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};p.align=crate::model::Align::Center;for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}}
                     box_ = box_.child(inner);
                 }
@@ -1060,7 +1189,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                     } else {
                         inner = inner.rounded(px(2.));
                     }
-                    if t.vertical {inner=inner.child(super::vertical::element(&super::vertical::box_paras(block,&view.note_nos,placed.style),(bw/zoom-16.).max(8.),(placed.h-8.).max(8.),zoom));}
+                    if t.vertical {inner=inner.child(super::vertical::element(&super::vertical::box_paras(block,&view.pages.note_nos,placed.style),(bw/zoom-16.).max(8.),(placed.h-8.).max(8.),zoom));}
                     else if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}} else {inner=inner.child(block.text.plain_text());}
                     box_ = box_.child(inner);
                 }
@@ -1080,6 +1209,8 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                 )
                 .into_any_element()
         }
+        // An empty one, of which only the frame is to be seen.
+        BlockKind::Callout { .. } => div().into_any_element(),
         _ => div()
             .w(px(w * zoom))
             .h(px(placed.h * zoom))
@@ -1088,6 +1219,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
             .justify_center()
             .text_size(px(11. * zoom))
             .text_color(Theme::text_caption())
+            .when_some(layout::block_tint(block), |d, tint| d.bg(tint))
             .child(if matches!(block.kind, BlockKind::PageBreak) { crate::settings::text("分页符") } else { "—" })
             .into_any_element(),
     }
@@ -1238,7 +1370,9 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     }
 
     let paint_placed = |view: &WriterView, placed: &layout::Placed, sheet: Div, zoom: f32, cx: &mut Context<WriterView>| {
-        let Some(block) = find_block(&view.core.doc, placed.id) else { return sheet };
+        let Some(block) = view.core.block(placed.id) else { return sheet };
+        let sheet = sheet.when(layout::revised(block), |d| d.child(div().absolute().left(px((m.left - layout::CHANGE_BAR) * zoom)).top(px((m.top + placed.y) * zoom))
+            .w(px((1.5 * zoom).max(1.))).h(px(placed.height() * zoom)).bg(theme::c(craft::N500))));
         let mut col = div()
             .absolute()
             .left(px((m.left + placed.x) * zoom))
@@ -1253,17 +1387,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                 col = col.bg(bg);
             }
             let mut row = div().flex().items_start().w_full();
-            if let Some(marker) = &placed.marker {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .w(px(layout::MARKER_W * zoom))
-                        .text_size(px(placed.style.size * zoom))
-                        .line_height(px(placed.style.line * zoom))
-                        .text_color(Theme::text())
-                        .child(marker.clone()),
-                );
-            }
+            if placed.style.marker > 0. { row = row.child(marker_el(placed.marker.clone(), &placed.style, zoom)); }
             let mut lines = div().flex().flex_col().flex_1().min_w_0();
             for (i, line) in placed.lines.iter().enumerate() {
                 lines = lines.child(paint_line(view, block, line, placed, i == 0, i + 1 == placed.lines.len(), zoom));
@@ -1274,7 +1398,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                 let m = block.text.marks_at(0);
                 let ink = m.color_hex.map(|c| Hsla::from(rgb(c))).or_else(|| m.text_color.as_ref().and_then(|n| theme::text_color(&n.0))).unwrap_or_else(Theme::text);
                 let font = block.ext.as_ref().and_then(|e| e.drop_cap.as_ref()).and_then(|d| d.font.clone()).or(m.font.clone());
-                let x = if g.margin { -(g.size * 0.8 + 4.) } else { placed.indent_first.max(0.) } + if placed.marker.is_some() { layout::MARKER_W } else { 0. };
+                let x = if g.margin { -(g.size * 0.8 + 4.) } else { placed.indent_first.max(0.) } + if placed.marker.is_some() { placed.style.marker } else { 0. };
                 col = col.child(div().absolute().left(px(x * zoom)).top(px(-g.size * 0.08 * zoom)).text_size(px(g.size * zoom)).line_height(px(g.size * 1.15 * zoom)).text_color(ink)
                     .when_some(font, |d, f| d.font_family(crate::fonts::drawn(&f).to_string())).when(m.bold, |d| d.font_weight(FontWeight::BOLD)).child(block.text.text[..g.len].to_string()));
             }
@@ -1294,13 +1418,15 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         sheet.child(col)
     };
 
+    for f in page.frames() { sheet = sheet.children(frame_el(view, &f, (m.left, m.top), zoom)); }
+
     // task-30 环绕: 衬于文字下方 floats paint under the content, everything
     // else on top of it.
     let mut floats: Vec<&layout::Placed> = vec![];
     for band in &page.bands {
         for placed in &band.placements {
             if placed.overlay
-                && find_block(&view.core.doc, placed.id).is_some_and(|b| matches!(b.kind, BlockKind::Image { wrap: Some(crate::model::ImageWrap::Behind), .. }))
+                && view.core.block(placed.id).is_some_and(|b| matches!(b.kind, BlockKind::Image { wrap: Some(crate::model::ImageWrap::Behind), .. }))
             {
                 sheet = paint_placed(view, placed, sheet, zoom, cx);
             } else if placed.overlay {
@@ -1322,10 +1448,10 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     }
     for note in &page.notes {
         let pos=note.pos;
-        let text=StyledText::new(note.text.text.clone()).with_runs(build_runs(&note.text,&note_spec,None,None));
+        let (text,runs,size,h)=(SharedString::from(note.text.text.clone()),build_runs(&note.text,&note_spec,None,None),note_spec.size,px(note.h*zoom));
+        let text=canvas(|_,_,_|(),move|b,_,window,cx| {let line=shape_zoomed(text,size,zoom,&runs,window.text_system());let _=line.paint_background(b.origin,h,window,cx);let _=line.paint(b.origin,h,window,cx);}).size_full();
         sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px((m.top+note.y)*zoom))
-            .w(px(page.content_w*zoom)).h(px(note.h*zoom)).whitespace_nowrap()
-            .text_size(px(note_spec.size)).line_height(px(note.h*zoom)).text_color(Theme::text()).cursor_pointer().child(text)
+            .w(px(page.content_w*zoom)).h(px(note.h*zoom)).cursor_pointer().child(text)
             .on_mouse_down(MouseButton::Left,cx.listener(move|v,ev:&MouseDownEvent,window,cx| {
                 cx.stop_propagation();
                 if ev.click_count==2 {v.open_note_edit(pos,window,cx);}
@@ -1335,15 +1461,32 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     sheet.into_any_element()
 }
 
-/// The scrollable stack of sheets.
-pub fn render_pages(view: &WriterView, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
+/// Above the first sheet and below the last.
+pub const STACK_PAD: f32 = 22.;
+/// The scrollable stack of sheets, at most `view_h` px of it showing. Sheets
+/// out of sight are left empty, one box for all in a row, except those whose
+/// lines and boxes something else needs (`WriterView::needed_pages`).
+pub fn render_pages(view: &WriterView, zoom: f32, view_h: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let total = view.pages.len().max(1);
-    let max_page_w = view.pages.pages.iter().map(|page| page.setup.size_px().0).fold(view.page_setup().size_px().0, f32::max);
-    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(max_page_w*zoom+2.*SHEET_PAD));
+    let max_page_w = view.largest_page().0;
+    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(STACK_PAD)).w_full().min_w(px(max_page_w*zoom+2.*SHEET_PAD));
+    let heights: Vec<f32> = view.pages.pages.iter().map(|page| page.setup.size_px().1 * zoom).collect();
+    let near = crate::ui::in_sight(&heights, STACK_PAD, PAGE_GAP, -f32::from(view.scroll.offset().y), view_h);
+    let needed = view.needed_pages();
+    // Where the last box put in ends, and the last page: added up as the layout does, so that a box
+    // for many pages leaves the next one where they would, to the pixel.
+    let (mut end, mut y) = (STACK_PAD, STACK_PAD);
+    let gap = |after: f32| if after == STACK_PAD { 0. } else { PAGE_GAP };
+    let room = |end: f32, y: f32| (y > end).then(|| div().flex_none().h(px(y - end - gap(end))));
     for (i, page) in view.pages.pages.iter().enumerate() {
-        stack = stack.child(paint_page(view, page, i + 1, total, zoom, cx));
+        let next = y + (gap(y) + heights[i]);
+        if near.contains(&i) || needed.contains(&i) {
+            stack = stack.children(room(end, y)).child(paint_page(view, page, i + 1, total, zoom, cx));
+            end = next;
+        }
+        y = next;
     }
-    stack.into_any_element()
+    stack.children(room(end, y)).into_any_element()
 }
 
 /// Page-area background: the grey desk the sheets sit on.
@@ -1367,7 +1510,7 @@ pub fn status_text(view: &WriterView) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     fn measured_hit(block:&super::Block,line:&super::Line,zoom:f32,align:crate::model::Align)->super::LineHit {
-        use super::*;let mut stops=vec![];let mut advance=px(0.);for seg in line_segments(block,line,&layout::run_style(&block.kind,0),zoom) {let mut xs=vec![];let mut width=px(0.);for (i,g) in seg.rich.text.grapheme_indices(true) {xs.push((i,width));width+=px(seg.size*if g=="W" {0.9} else {0.5});}xs.push((seg.rich.len(),width));let local=caret_stops(&seg.rich.text,&seg.rich.text,width,|i|xs.iter().find(|(at,_)|*at>=i).unwrap().1);for (i,x) in local {stops.push((seg.rel_start+i,advance+x));}advance+=width;}stops.dedup_by_key(|(i,_)|*i);let bounds=Bounds::new(point(px(100.),px(50.)),size(px(900.*zoom),px(line.h*zoom)));LineHit {block:block.id,start:line.start,end:line.end,bounds,dx:line_dx(align,bounds.size.width,advance,px(12.*zoom)),stops}
+        use super::*;let mut stops=vec![];let mut advance=px(0.);for seg in line_segments(block,line,&layout::run_style(&block.kind,0),zoom) {let mut xs=vec![];let mut width=px(0.);for (i,g) in seg.rich.text.grapheme_indices(true) {xs.push((i,width));width+=px(seg.size*if g=="W" {0.9} else {0.5});}xs.push((seg.rich.len(),width));let local=caret_stops(&seg.rich.text,&seg.rich.text,width,|i|xs.iter().find(|(at,_)|*at>=i).unwrap().1);for (i,x) in local {stops.push((seg.rel_start+i,advance+x));}advance+=width;}stops.dedup_by_key(|(i,_)|*i);let bounds=Bounds::new(point(px(100.),px(50.)),size(px(900.*zoom),px(line.h*zoom)));LineHit {block:block.id,start:line.start,end:line.end,bounds,down:false,dx:line_dx(align,bounds.size.width,advance,px(12.*zoom)),stops}
     }
 
     #[test]
@@ -1380,6 +1523,28 @@ mod tests {
     #[test]
     fn caret_stops_empty_and_inline_object_labels_keep_source_byte_boundaries() {
         use super::*;assert_eq!(caret_stops("","",px(0.),|_|px(0.)),vec![(0,px(0.))]);for display in ["1","123","注"] {assert_eq!(caret_stops("\u{fffc}",display,px(30.),|_|panic!("objects use endpoints")),vec![(0,px(0.)),(3,px(30.))]);}let b=Block::text("");let line=Line {start:0,end:0,h:22.};let h=measured_hit(&b,&line,2.,crate::model::Align::Left);assert_eq!(h.offset_at(px(-100.)),0);assert_eq!(h.offset_at(px(9999.)),0);let clustered=LineHit {end:2,stops:vec![(0,px(0.)),(1,px(20.)),(2,px(20.))],..h};assert_eq!(clustered.offset_at(clustered.bounds.left()+clustered.dx+px(21.)),2);
+    }
+
+    /// At every zoom a line fits the width it was broken for.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zoomed_lines_end_where_they_were_broken() {
+        use super::*;
+        use crate::model::Marks;
+        let system = gpui::mac_text_system();
+        let style = layout::run_style(&BlockKind::Text, 0);
+        let mut rt = RichText::default();
+        for i in 0..6 { rt.push("The quick brown fox jumps over the ", Marks::default()); rt.push("lazy dog, ", Marks { bold: i % 2 == 0, italic: i % 2 == 1, ..Default::default() }); }
+        let lines = layout::rich_lines(&rt, &style, 540., &mut |text, marks, size| shape_metrics(text, marks, size, &style, &system));
+        assert!(lines.len() > 3);
+        for zoom in [0.25, BASE_SCALE, 1., 2.] {
+            let spec = spec_for(&style, zoom);
+            for l in &lines {
+                let rich = slice_rich(&rt, l.start..l.end);
+                let shaped = shape_zoomed(rich.text.clone().into(), spec.size, zoom, &build_runs(&rich, &spec, None, None), &system);
+                assert!(f32::from(shaped.x_for_index(rich.text.trim_end().len())) <= 541. * zoom, "{zoom} {:?}", rich.text);
+            }
+        }
     }
 
     #[test]

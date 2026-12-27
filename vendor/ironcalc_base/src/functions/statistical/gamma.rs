@@ -1,7 +1,8 @@
-use statrs::distribution::{Continuous, ContinuousCDF, Gamma};
 use statrs::function::gamma::{gamma, ln_gamma};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -72,20 +73,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let rate = 1.0 / beta_scale;
-
-        let dist = match Gamma::new(alpha, rate) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Gamma distribution".to_string(),
-                )
-            }
-        };
-
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        // pureoffice: statrs never returns for a large alpha
+        let result = tails::gamma(Part::of(cumulative), x, alpha, beta_scale);
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -133,20 +122,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let rate = 1.0 / beta_scale;
-
-        let dist = match Gamma::new(alpha, rate) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Gamma distribution".to_string(),
-                )
-            }
-        };
-
-        let x = dist.inverse_cdf(p);
+        // pureoffice: the solver of statrs never returns for a large alpha
+        let x = quantile::gamma(p, 1.0 - p, alpha, beta_scale);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,

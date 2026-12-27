@@ -3,6 +3,7 @@ use crate::cast::NumberOrArray;
 use crate::constants::EXCEL_PRECISION;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::running_totals::Totals;
 use crate::number_format::{to_excel_precision, to_precision};
 use crate::single_number_fn;
 use crate::{
@@ -12,11 +13,11 @@ use std::f64::consts::PI;
 
 impl<'a> Model<'a> {
     pub(crate) fn fn_min(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.min_or_max(args, cell, f64::min)
+        self.min_or_max(args, cell, f64::min, |totals| totals.min)
     }
 
     pub(crate) fn fn_max(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.min_or_max(args, cell, f64::max)
+        self.min_or_max(args, cell, f64::max, |totals| totals.max)
     }
 
     /// MIN and MAX: `pick` keeps the one of two numbers the function is after.
@@ -30,6 +31,7 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
         pick: fn(f64, f64) -> f64,
+        of_totals: fn(&Totals) -> f64,
     ) -> CalcResult {
         let mut result = f64::NAN;
         for arg in args {
@@ -54,6 +56,21 @@ impl<'a> Model<'a> {
                             cell,
                             "Ranges are in different sheets".to_string(),
                         );
+                    }
+                    let right = match self.last_used_cell(&left, &right, cell) {
+                        Ok(right) => right,
+                        Err(error) => return error,
+                    };
+                    // pureoffice: the totals start from no number at all.
+                    if result.is_nan() {
+                        match self.running_totals(&left, &right, true) {
+                            Some(Ok(totals)) => {
+                                result = of_totals(&totals);
+                                continue;
+                            }
+                            Some(Err(error)) => return error,
+                            None => {}
+                        }
                     }
                     for row in left.row..(right.row + 1) {
                         for column in left.column..(right.column + 1) {
@@ -130,6 +147,14 @@ impl<'a> Model<'a> {
                             origin: cell,
                             message: "Minimum length must be non-negative".to_string(),
                         };
+                    }
+                    // pureoffice: the longest Excel takes, instead of any amount of memory
+                    if f >= 256.0 {
+                        return CalcResult::new_error(
+                            Error::NUM,
+                            cell,
+                            "Minimum length must be at most 255".to_string(),
+                        );
                     }
                     f.trunc() as usize
                 }
@@ -233,7 +258,7 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let mut result = 0.0;
+        let mut result: f64 = 0.0;
         for arg in args {
             // Handle reference special case. Behaviour of a reference is equivalent to a range of one cell.
             let arg = match arg {
@@ -283,6 +308,22 @@ impl<'a> Model<'a> {
                             column2 = c;
                         }
                         Err(message) => return CalcResult::new_error(Error::ERROR, cell, message),
+                    }
+                    // pureoffice: the totals start from zero, and so must this.
+                    if result.to_bits() == 0 {
+                        let last = CellReferenceIndex {
+                            sheet: left.sheet,
+                            row: row2,
+                            column: column2,
+                        };
+                        match self.running_totals(&left, &last, true) {
+                            Some(Ok(totals)) => {
+                                result = totals.sum;
+                                continue;
+                            }
+                            Some(Err(error)) => return error,
+                            None => {}
+                        }
                     }
                     for row in row1..row2 + 1 {
                         for column in column1..(column2 + 1) {
@@ -539,12 +580,10 @@ impl<'a> Model<'a> {
 
     /// SUMIFS(sum_range, criteria_range1, criteria1, [criteria_range2, criteria2], ...)
     pub(crate) fn fn_sumifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut total = 0.0;
-        let sum = |value| total += value;
-        if let Err(e) = self.apply_ifs(args, cell, sum) {
-            return e;
+        match self.apply_ifs(args, cell) {
+            Ok(totals) => CalcResult::Number(totals.sum),
+            Err(e) => e,
         }
-        CalcResult::Number(total)
     }
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -1044,7 +1083,8 @@ impl<'a> Model<'a> {
         }
         let mut acc = 1.0;
         let mut k = 2.0;
-        while k <= x {
+        // pureoffice: not all the way to x, it is infinite from 171 on
+        while k <= x && acc < f64::INFINITY {
             acc *= k;
             k += 1.0;
         }
@@ -1060,7 +1100,7 @@ impl<'a> Model<'a> {
         }
         let mut acc = 1.0;
         let mut k = if x % 2.0 == 0.0 { 2.0 } else { 1.0 };
-        while k <= x {
+        while k <= x && acc < f64::INFINITY {
             acc *= k;
             k += 2.0;
         }
@@ -1212,13 +1252,7 @@ impl<'a> Model<'a> {
                 message: "k cannot be greater than n".to_string(),
             };
         }
-        let k = k as usize;
-        let mut result = 1.0;
-        for i in 0..k {
-            let t = i as f64;
-            result *= (n - t) / (t + 1.0);
-        }
-        CalcResult::Number(result)
+        CalcResult::Number(choose(n, k))
     }
 
     // PERCENTOF(part, total) — returns SUM(part) / SUM(total) as a decimal fraction.
@@ -1259,6 +1293,10 @@ impl<'a> Model<'a> {
                 message: "Arguments must be non-negative integers".to_string(),
             };
         }
+        // pureoffice: k steps would take forever for COMBINA(2, 10^15)
+        if k >= ENDLESS_ROW {
+            return CalcResult::Number(choose(n + k - 1.0, k.min(n - 1.0)));
+        }
         let k = k as usize;
         let mut result = 1.0;
         for i in 0..k {
@@ -1267,6 +1305,24 @@ impl<'a> Model<'a> {
         }
         CalcResult::Number(result)
     }
+}
+
+/// From this n on the largest n! / (k! (n - k)!) is infinite.
+const ENDLESS_ROW: f64 = 1030.0;
+
+/// pureoffice: n! / (k! (n - k)!) for whole numbers with 0 <= k <= n, infinite
+/// if it is too large. It is after 1030 steps at the latest.
+pub(super) fn choose(n: f64, k: f64) -> f64 {
+    // The other end of a row has the same numbers. Without infinite ones in
+    // between the way is short enough from this end
+    let k = if n >= ENDLESS_ROW { k.min(n - k) } else { k };
+    let mut result = 1.0;
+    let mut i = 0.0;
+    while i < k && result < f64::INFINITY {
+        result *= (n - i) / (i + 1.0);
+        i += 1.0;
+    }
+    result
 }
 
 /// How ROUND, ROUNDUP, ROUNDDOWN and TRUNC round.

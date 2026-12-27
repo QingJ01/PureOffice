@@ -207,7 +207,7 @@ impl Writer<'_> {
         if src.starts_with("http://") || src.starts_with("https://") {
             return src.to_string();
         }
-        let Some(path) = crate::store::export_path_in(self.opts.library_root.unwrap_or(&crate::store::Store::root_dir()), src) else { self.missing += 1; return String::new() };
+        let Some(path) = crate::store::own_file(self.opts.library_root.unwrap_or(&crate::store::Store::root_dir()), src) else { self.missing += 1; return String::new() };
         if let Some((_, rel)) = self.files.iter().find(|(p, _)| *p == path) {
             return rel.clone();
         }

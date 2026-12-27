@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::hash::Hasher;
 
 use crate::constants::{self, LAST_COLUMN, LAST_ROW};
+use crate::evaluation::KeyHasher;
 use crate::expressions::types::CellReferenceIndex;
 use crate::expressions::utils::{is_valid_column_number, is_valid_row};
 use crate::model::CellStructure;
@@ -677,6 +679,29 @@ impl Worksheet {
             }
         }
         Ok(constants::DEFAULT_ROW_HEIGHT)
+    }
+
+    /// pureoffice: a number that is another one whenever the content of a cell
+    /// (typed or calculated, or its style) or which rows and columns are hidden
+    /// has changed. As long as it is the same, what was worked out from them
+    /// holds. After an undo it may be the one from before the edit again.
+    ///
+    /// It does not read the cells, and is cheap enough to ask for every frame.
+    /// The text of a formula that another sheet's new name changed is not a
+    /// change: its value is the same.
+    pub fn content_version(&self) -> u64 {
+        let mut version = KeyHasher::default();
+        self.sheet_data.hash_stamps(&mut version);
+        for row in self.rows.iter().filter(|row| row.hidden) {
+            version.write_i32(row.r);
+        }
+        // So that no row can pass for a column.
+        version.write_u32(u32::MAX);
+        for column in self.cols.iter().filter(|column| column.hidden) {
+            version.write_i32(column.min);
+            version.write_i32(column.max);
+        }
+        version.finish()
     }
 
     /// Calculates dimension of the sheet. This function isn't cheap to calculate.

@@ -1,6 +1,5 @@
-use statrs::distribution::{Discrete, DiscreteCDF, Hypergeometric};
-
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -77,23 +76,19 @@ impl<'a> Model<'a> {
             };
         }
 
+        // pureoffice: as in BINOM.DIST
+        if number_pop > u64::MAX as f64 {
+            return CalcResult::new_error(Error::NUM, cell, "Population too large".to_string());
+        }
+
         let n_pop = number_pop as u64;
         let k_pop = population_s as u64;
         let n_sample = number_sample as u64;
         let k = sample_s as u64;
 
-        let dist = match Hypergeometric::new(n_pop, k_pop, n_sample) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for hypergeometric distribution".to_string(),
-                )
-            }
-        };
-
-        let prob = if cumulative { dist.cdf(k) } else { dist.pmf(k) };
+        // pureoffice: statrs adds up all probabilities from 0 to sample_s
+        let part = Part::of(cumulative);
+        let prob = tails::hypergeometric(part, k, n_sample, k_pop, n_pop);
 
         if !prob.is_finite() {
             return CalcResult::Error {

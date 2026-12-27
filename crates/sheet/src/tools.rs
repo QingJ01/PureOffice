@@ -326,8 +326,7 @@ impl Workbook {
         let filtered = self.filter_excluded(sheet);
         self.write_rows(sheet, &seats, c1, &kept)?;
         let area = crate::calc::expressions::types::Area { sheet, row: r1 + kept.len() as i32, column: c1, width: c2 - c1 + 1, height: removed as i32 };
-        self.model.range_clear_contents(&area)?;
-        self.auto_evaluate();
+        self.evaluate_once(|w| w.model.range_clear_contents(&area))?;
         // The records moved up: filters hide the ones they leave out where they are now.
         if let Some(f) = self.sheet_name(sheet).and_then(|n| self.x.sheets.get_mut(&n)?.adv_filter.as_mut()) && f.list.1 <= c2 && c1 <= f.list.3 {
             let moved: Vec<i32> = seats.iter().zip(&kept).filter(|(_, k)| f.out.contains(&k.from)).map(|(&r, _)| r).collect();

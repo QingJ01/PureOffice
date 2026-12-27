@@ -51,28 +51,30 @@ pub fn eq_source_at(core: &crate::editor::core::Core, pos: crate::editor::core::
 /// First `katexEqnNo` per block, in document order — paint mirrors the order
 /// `measure` sees (`chunks` walks the same flattened rows).
 pub fn eq_numbers(doc: &Document) -> rustc_hash::FxHashMap<BlockId, u32> {
-    fn walk(blocks: &[Block], map: &mut rustc_hash::FxHashMap<BlockId, u32>, n: &mut u32) {
-        for b in blocks {
-            let eqs = eq_spans(&b.text);
-            if !eqs.is_empty() {
-                map.insert(b.id, *n);
-                for (_, src) in &eqs {
-                    *n += math::numbers_in(src);
-                }
-            }
-            if let crate::model::BlockKind::Table(t) = &b.kind {
-                for row in &t.rows {
-                    for cell in row {
-                        walk(&cell.blocks, map, n);
-                    }
-                }
-            }
-            walk(&b.children, map, n);
-        }
-    }
     let mut map = rustc_hash::FxHashMap::default();
-    walk(&doc.blocks, &mut map, &mut 0);
+    number(&doc.blocks, &mut map, &mut 0);
     map
+}
+
+/// The same from a block on: `n` numbered equations come before it.
+pub fn number(blocks: &[Block], map: &mut rustc_hash::FxHashMap<BlockId, u32>, n: &mut u32) {
+    for b in blocks {
+        let eqs = eq_spans(&b.text);
+        if !eqs.is_empty() {
+            map.insert(b.id, *n);
+            for (_, src) in &eqs {
+                *n += math::numbers_in(src);
+            }
+        }
+        if let crate::model::BlockKind::Table(t) = &b.kind {
+            for row in &t.rows {
+                for cell in row {
+                    number(&cell.blocks, map, n);
+                }
+            }
+        }
+        number(&b.children, map, n);
+    }
 }
 
 // ------------------------------------------------------------- geometry

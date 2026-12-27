@@ -1,7 +1,7 @@
-use statrs::distribution::{ChiSquared, Continuous, ContinuousCDF};
-
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -45,18 +45,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match ChiSquared::new(df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Chi-squared distribution".to_string(),
-                )
-            }
-        };
-
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        // pureoffice: statrs is wrong for a large df
+        let result = tails::gamma(Part::of(cumulative), x, df / 2.0, 2.0);
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -108,20 +98,9 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match ChiSquared::new(df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Chi-squared distribution".to_string(),
-                )
-            }
-        };
-
         // Right-tail probability: P(X > x).
-        // Use sf(x) directly for better numerical properties than 1 - cdf(x).
-        let result = dist.sf(x);
+        // pureoffice: statrs is wrong for a large df
+        let result = tails::gamma(Part::Upper, x, df / 2.0, 2.0);
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
             return CalcResult::new_error(
@@ -168,18 +147,8 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match ChiSquared::new(df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Chi-squared distribution".to_string(),
-                )
-            }
-        };
-
-        let x = dist.inverse_cdf(p);
+        // pureoffice: the solver of statrs gives 9.3E-10 for anything smaller
+        let x = quantile::gamma(p, 1.0 - p, df / 2.0, 2.0);
 
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
@@ -231,20 +200,9 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match ChiSquared::new(df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Chi-squared distribution".to_string(),
-                )
-            }
-        };
-
         // Right-tail inverse: p = P(X > x) = SF(x) = 1 - CDF(x)
-        // So x = inverse_cdf(1 - p).
-        let x = dist.inverse_cdf(1.0 - p);
+        // pureoffice: see CHISQ.INV
+        let x = quantile::gamma(1.0 - p, p, df / 2.0, 2.0);
 
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
@@ -378,18 +336,8 @@ impl<'a> Model<'a> {
             total - 1
         };
 
-        let dist = match ChiSquared::new(df as f64) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid degrees of freedom in CHISQ.TEST".to_string(),
-                );
-            }
-        };
-
-        let mut p = 1.0 - dist.cdf(chi2);
+        // pureoffice: statrs is wrong for a large df
+        let mut p = tails::gamma(Part::Upper, chi2, df as f64 / 2.0, 2.0);
 
         // clamp tiny fp noise
         if p < 0.0 && p > -1e-15 {

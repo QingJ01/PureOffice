@@ -1,6 +1,6 @@
-use statrs::distribution::{Continuous, ContinuousCDF, StudentsT};
-
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile;
+use crate::functions::statistical::tails::{self, Part};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -72,18 +72,8 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.DIST".to_string(),
-                }
-            }
-        };
-
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        // pureoffice: statrs is wrong for a large df
+        let result = tails::student_t(Part::of(cumulative), x, df);
 
         if !result.is_finite() {
             return CalcResult::Error {
@@ -128,18 +118,8 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.DIST.2T".to_string(),
-                }
-            }
-        };
-
-        let upper_tail = 1.0 - dist.cdf(x);
+        // pureoffice: statrs is wrong for a large df
+        let upper_tail = tails::student_t(Part::Upper, x, df);
         let mut result = 2.0 * upper_tail;
 
         result = result.clamp(0.0, 1.0);
@@ -179,18 +159,8 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.DIST.RT".to_string(),
-                }
-            }
-        };
-
-        let result = 1.0 - dist.cdf(x);
+        // pureoffice: statrs is wrong for a large df
+        let result = tails::student_t(Part::Upper, x, df);
 
         if !result.is_finite() || result < 0.0 {
             return CalcResult::Error {
@@ -227,18 +197,8 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.INV".to_string(),
-                }
-            }
-        };
-
-        let x = dist.inverse_cdf(p);
+        // pureoffice: the solver of statrs never returns for a large df
+        let x = quantile::student_t(p, df);
 
         if !x.is_finite() {
             return CalcResult::Error {
@@ -275,20 +235,8 @@ impl<'a> Model<'a> {
             };
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid parameters for T.INV.2T".to_string(),
-                }
-            }
-        };
-
-        // Two-sided: F(x) = 1 - p/2
-        let target_cdf = 1.0 - p / 2.0;
-        let x = dist.inverse_cdf(target_cdf);
+        // pureoffice: the solver of statrs never returns for a large df
+        let x = quantile::student_t_two_tailed(p, df);
 
         if !x.is_finite() {
             return CalcResult::Error {
@@ -556,23 +504,12 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match StudentsT::new(0.0, 1.0, df) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Student's t distribution".to_string(),
-                );
-            }
-        };
-
-        let t_abs = t_stat.abs();
-        let cdf = dist.cdf(t_abs);
+        // pureoffice: statrs is wrong for a large df
+        let upper_tail = tails::student_t(Part::Upper, t_stat.abs(), df);
 
         let mut p = match tails {
-            TTestTails::OneTailed => 1.0 - cdf,
-            TTestTails::TwoTailed => 2.0 * (1.0 - cdf),
+            TTestTails::OneTailed => upper_tail,
+            TTestTails::TwoTailed => 2.0 * upper_tail,
         };
 
         // clamp tiny fp noise

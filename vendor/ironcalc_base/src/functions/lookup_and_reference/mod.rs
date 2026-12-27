@@ -8,6 +8,7 @@ use crate::{
 };
 
 use super::binary_search::binary_search_on_array;
+use super::exact_lookup::Equality;
 use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex, values_are_equal};
 
 mod address_areas;
@@ -83,6 +84,45 @@ impl LookupTable {
         }
     }
 
+    /// The position of `lookup_value` in the first row or column of the table,
+    /// for HLOOKUP and VLOOKUP.
+    fn find(
+        &self,
+        model: &mut Model,
+        lookup_value: &CalcResult,
+        in_row: bool,
+        is_sorted: bool,
+        cell: CellReferenceIndex,
+    ) -> Option<usize> {
+        if let (LookupTable::Range { left, right }, false) = (self, is_sorted) {
+            let end = if in_row {
+                CellReferenceIndex {
+                    row: left.row,
+                    ..*right
+                }
+            } else {
+                CellReferenceIndex {
+                    column: left.column,
+                    ..*right
+                }
+            };
+            return model.exact_position(
+                lookup_value,
+                left,
+                &end,
+                Equality::Lookup,
+                false,
+                |vector| lookup_index(lookup_value, vector, false),
+            );
+        }
+        let search_vector = if in_row {
+            self.first_row(model, cell)
+        } else {
+            self.first_column(model, cell)
+        };
+        lookup_index(lookup_value, &search_vector, is_sorted)
+    }
+
     /// Materializes the first row of the table (the search vector for HLOOKUP).
     fn first_row(&self, model: &mut Model, cell: CellReferenceIndex) -> Vec<CalcResult> {
         (0..self.columns())
@@ -126,6 +166,16 @@ fn lookup_index(
                 Box::new(move |x| compare_values(x, &lookup_value) == 0)
             };
         search_vector.iter().position(result_matches)
+    }
+}
+
+/// The 0-based index of `target` in `values`, for MATCH with match_type 0.
+fn match_position(target: &CalcResult, values: &[CalcResult]) -> Option<usize> {
+    if let CalcResult::String(s) = target {
+        let reg = from_wildcard_to_regex(&s.to_lowercase(), true).ok()?;
+        values.iter().position(|x| result_matches_regex(x, &reg))
+    } else {
+        values.iter().position(|x| values_are_equal(x, target))
     }
 }
 
@@ -410,6 +460,22 @@ impl<'a> Model<'a> {
         };
         let match_range = self.evaluate_node_in_context(&args[1], cell);
 
+        if let (CalcResult::Range { left, right }, 0) = (&match_range, match_type) {
+            if left.row == right.row || left.column == right.column {
+                return match self.exact_position(
+                    &target,
+                    left,
+                    right,
+                    Equality::Match,
+                    false,
+                    |vector| match_position(&target, vector),
+                ) {
+                    Some(l) => CalcResult::Number(l as f64 + 1.0),
+                    None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
+                };
+            }
+        }
+
         // MATCH operates on a vector (a single row or single column). We
         // materialize the second argument, be it a range reference or an array
         // literal, into a flat list of values and then run the search on it.
@@ -445,25 +511,9 @@ impl<'a> Model<'a> {
             }
             0 => {
                 // We apply linear search
-                let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
-                    if let CalcResult::String(s) = &target {
-                        if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
-                            Box::new(move |x| result_matches_regex(x, &reg))
-                        } else {
-                            Box::new(move |_| false)
-                        }
-                    } else {
-                        Box::new(move |x| values_are_equal(x, &target))
-                    };
-                for (l, value) in values.iter().enumerate() {
-                    if result_matches(value) {
-                        return CalcResult::Number(l as f64 + 1.0);
-                    }
-                }
-                CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Not found".to_string(),
+                match match_position(&target, &values) {
+                    Some(l) => CalcResult::Number(l as f64 + 1.0),
+                    None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
                 }
             }
             _ => {
@@ -535,8 +585,7 @@ impl<'a> Model<'a> {
             };
         }
         // We look for `lookup_value` in the first row of the table
-        let search_vector = table.first_row(self, cell);
-        match lookup_index(&lookup_value, &search_vector, is_sorted) {
+        match table.find(self, &lookup_value, true, is_sorted, cell) {
             Some(column) => table.get(self, row_index - 1, column as i32, cell),
             None => CalcResult::Error {
                 error: Error::NA,
@@ -599,8 +648,7 @@ impl<'a> Model<'a> {
             };
         }
         // We look for `lookup_value` in the first column of the table
-        let search_vector = table.first_column(self, cell);
-        match lookup_index(&lookup_value, &search_vector, is_sorted) {
+        match table.find(self, &lookup_value, false, is_sorted, cell) {
             Some(row) => table.get(self, row as i32, column_index - 1, cell),
             None => CalcResult::Error {
                 error: Error::NA,
@@ -737,7 +785,11 @@ impl<'a> Model<'a> {
                 tooltip: None,
             },
         };
-        self.links.insert((cell.sheet, cell.row, cell.column), link);
+        // pureoffice: the formula of a rule, which no cell runs, attaches none:
+        // nothing would take it away again.
+        if !self.evaluation.is_rule || !self.evaluation.stack.is_empty() {
+            self.links.insert((cell.sheet, cell.row, cell.column), link);
+        }
         display
     }
 

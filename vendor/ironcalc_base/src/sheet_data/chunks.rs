@@ -5,9 +5,11 @@ use std::borrow::Cow;
 
 use bitcode::{Decode, Encode};
 
+use super::changes::{Changes, Was};
 use super::row::Row;
+use super::stamp::Stamp;
 use crate::constants::LAST_ROW;
-use crate::types::Cell;
+use crate::types::{ArrayKind, Cell, FormulaValue, SpillValue};
 
 const CHUNK_BITS: u32 = 10;
 const CHUNK_ROWS: usize = 1 << CHUNK_BITS;
@@ -29,22 +31,55 @@ pub struct SheetData {
     chunks: Vec<Option<Box<Chunk>>>,
     /// How many rows exist.
     row_count: usize,
+    /// pureoffice: what changed since the last evaluation. Not saved.
+    #[bitcode(skip)]
+    changes: Changes,
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
-struct Chunk {
+pub(crate) struct Chunk {
     /// Always `CHUNK_ROWS` long.
     rows: Vec<Option<Row>>,
     /// How many of them exist. A chunk with none is freed.
     used: usize,
+    /// pureoffice: says which content this is. Not saved.
+    #[bitcode(skip)]
+    stamp: Stamp,
 }
 
 impl Chunk {
     fn new() -> Self {
         let mut rows = Vec::new();
         rows.resize_with(CHUNK_ROWS, || None);
-        Chunk { rows, used: 0 }
+        Chunk {
+            rows,
+            used: 0,
+            stamp: Stamp::default(),
+        }
     }
+}
+
+/// pureoffice: whether two cells are the same down to the sign of a zero.
+fn is_identical(a: &Option<Cell>, b: &Option<Cell>) -> bool {
+    let number = |cell: &Option<Cell>| match cell {
+        Some(
+            Cell::NumberCell { v, .. }
+            | Cell::CellFormula {
+                v: FormulaValue::Number(v),
+                ..
+            }
+            | Cell::ArrayFormula {
+                v: FormulaValue::Number(v),
+                ..
+            }
+            | Cell::SpillCell {
+                v: SpillValue::Number(v),
+                ..
+            },
+        ) => Some(v.to_bits()),
+        _ => None,
+    };
+    number(a) == number(b) && a == b
 }
 
 /// The chunk and the place in it of a row, if the row is within the sheet.
@@ -71,7 +106,9 @@ impl SheetData {
     #[inline]
     fn row_mut(&mut self, row: i32) -> Option<&mut Row> {
         let (chunk, index) = locate(row)?;
-        self.chunks.get_mut(chunk)?.as_mut()?.rows[index].as_mut()
+        let chunk = self.chunks.get_mut(chunk)?.as_mut()?;
+        chunk.stamp.forget();
+        chunk.rows[index].as_mut()
     }
 
     /// The row, created if it does not exist. `None` outside the sheet.
@@ -81,6 +118,7 @@ impl SheetData {
             self.chunks.resize_with(chunk + 1, || None);
         }
         let chunk = self.chunks[chunk].get_or_insert_with(|| Box::new(Chunk::new()));
+        chunk.stamp.forget();
         if chunk.rows[index].is_none() {
             chunk.rows[index] = Some(Row::default());
             chunk.used += 1;
@@ -115,16 +153,19 @@ impl SheetData {
 
     /// The cell at a position, to be changed in place.
     pub fn cell_mut(&mut self, row: i32, column: i32) -> Option<&mut Cell> {
+        self.note_change(row, column);
         self.row_mut(row)?.get_mut(column)
     }
 
     /// Puts a cell at a position and returns the one that was there.
     pub fn set_cell(&mut self, row: i32, column: i32, cell: Cell) -> Option<Cell> {
+        self.note_change(row, column);
         self.row_or_insert(row)?.insert(column, cell)
     }
 
     /// Removes the cell at a position and returns it.
     pub fn remove_cell(&mut self, row: i32, column: i32) -> Option<Cell> {
+        self.note_change(row, column);
         let row_data = self.row_mut(row)?;
         let cell = row_data.remove(column)?;
         if row_data.is_empty() {
@@ -209,8 +250,167 @@ impl SheetData {
         }
     }
 
+    /// pureoffice: the formula cells, in natural order: row, column, index of
+    /// the formula, and whether it is the anchor of an array with other cells.
+    pub(crate) fn formulas(&self) -> impl Iterator<Item = (i32, i32, i32, bool)> + '_ {
+        self.rows_in_order()
+            .filter_map(|(row, row_data)| match row_data {
+                Row::Cells(cells) => Some((row, cells)),
+                Row::Numbers { .. } => None,
+            })
+            .flat_map(|(row, cells)| {
+                cells.iter().filter_map(move |(column, cell)| match cell {
+                    Cell::CellFormula { f, .. } => Some((row, *column, *f, false)),
+                    Cell::ArrayFormula { f, r, kind, .. } => {
+                        let is_single = *r == (1, 1) && matches!(kind, ArrayKind::Dynamic);
+                        Some((row, *column, *f, !is_single))
+                    }
+                    _ => None,
+                })
+            })
+    }
+
+    /// pureoffice: what is at a position, as far as the evaluation cares.
+    pub(crate) fn what_is_at(&self, row: i32, column: i32) -> Was {
+        match self.cell(row, column).as_deref() {
+            None => Was::Absent,
+            Some(Cell::CellFormula { f, .. }) => Was::Formula(*f),
+            Some(Cell::ArrayFormula {
+                f,
+                r: (1, 1),
+                kind: ArrayKind::Dynamic,
+                ..
+            }) => Was::Single(*f),
+            Some(Cell::ArrayFormula { .. } | Cell::SpillCell { .. }) => Was::Array,
+            Some(_) => Was::Constant,
+        }
+    }
+
+    /// pureoffice: whether there is a formula at a position that was evaluated.
+    pub(crate) fn has_result(&self, row: i32, column: i32) -> bool {
+        match self.cell(row, column).as_deref() {
+            Some(Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) => {
+                !matches!(v, FormulaValue::Unevaluated)
+            }
+            _ => false,
+        }
+    }
+
+    /// pureoffice: the cell at a position is about to change.
+    #[inline]
+    fn note_change(&mut self, row: i32, column: i32) {
+        if self.changes.wanted(row, column) {
+            let was = self.what_is_at(row, column);
+            self.changes.push(row, column, was);
+        }
+    }
+
+    fn note_row_change(&mut self, row: i32) {
+        if self.changes.since().is_some() {
+            for column in self.columns_in_row(row) {
+                self.note_change(row, column);
+            }
+        }
+    }
+
+    /// pureoffice: starts the list of changes over: the sheet holds the results
+    /// of the evaluation `since`. With `None` no list is kept. Returns the
+    /// list until now.
+    pub(crate) fn follow_changes(&mut self, since: Option<u64>) -> Changes {
+        std::mem::replace(&mut self.changes, Changes::new(since))
+    }
+
+    /// pureoffice: the evaluation the list of changes starts from, if there is
+    /// a list.
+    pub(crate) fn changes_since(&self) -> Option<u64> {
+        self.changes.since()
+    }
+
+    /// pureoffice: what the chunks of rows are, one after the other: two with
+    /// the same stamp are the same. `None` for one without rows.
+    pub(crate) fn chunk_stamps(&self) -> Vec<Option<u64>> {
+        self.chunks.iter().map(|chunk| Some(chunk.as_ref()?.stamp.get())).collect()
+    }
+
+    /// pureoffice: what the cells are, for `Worksheet::content_version`.
+    pub(crate) fn hash_stamps(&self, hasher: &mut impl std::hash::Hasher) {
+        hasher.write_usize(self.chunks.len());
+        for chunk in &self.chunks {
+            hasher.write_u64(chunk.as_ref().map_or(0, |chunk| chunk.stamp.get()));
+        }
+    }
+
+    /// pureoffice: a chunk of rows, to be saved.
+    pub(crate) fn chunk(&self, index: usize) -> Option<&Chunk> {
+        self.chunks.get(index)?.as_deref()
+    }
+
+    /// pureoffice: the chunks as they were saved, with their stamps.
+    pub(crate) fn from_chunks(chunks: Vec<Option<(u64, Chunk)>>) -> Self {
+        let chunks: Vec<Option<Box<Chunk>>> = chunks
+            .into_iter()
+            .map(|chunk| {
+                let (stamp, mut chunk) = chunk?;
+                chunk.stamp.set(stamp);
+                Some(Box::new(chunk))
+            })
+            .collect();
+        SheetData {
+            row_count: chunks.iter().flatten().map(|chunk| chunk.used).sum(),
+            chunks,
+            changes: Changes::default(),
+        }
+    }
+
+    /// pureoffice: puts chunks back that were saved, in place of those there
+    /// are now, and leaves the sheet with `count` of them. The cells that are
+    /// other ones then are changes, like any other. Returns them.
+    pub(crate) fn restore_chunks(
+        &mut self,
+        count: usize,
+        chunks: Vec<(usize, Option<(u64, Chunk)>)>,
+    ) -> Vec<(i32, i32)> {
+        let mut changed = Vec::new();
+        self.chunks.resize_with(count.max(self.chunks.len()), || None);
+        for (index, saved) in chunks {
+            let from = changed.len();
+            let before = self.chunks[index].as_deref().map(|chunk| &chunk.rows);
+            let after = saved.as_ref().map(|(_, chunk)| &chunk.rows);
+            for place in 0..CHUNK_ROWS {
+                let row = |rows: Option<&Vec<Option<Row>>>| rows?[place].clone();
+                let (before, after) = (row(before), row(after));
+                let columns = |row: &Option<Row>| -> Vec<i32> {
+                    row.iter().flat_map(Row::iter).map(|(column, _)| column).collect()
+                };
+                let mut all = columns(&before);
+                all.extend(columns(&after));
+                all.sort_unstable();
+                all.dedup();
+                let cell = |row: &Option<Row>, column: i32| {
+                    row.as_ref().and_then(|row| row.get(column).map(Cow::into_owned))
+                };
+                all.retain(|column| {
+                    !is_identical(&cell(&before, *column), &cell(&after, *column))
+                });
+                let number = ((index << CHUNK_BITS) | place) as i32;
+                changed.extend(all.into_iter().map(|column| (number, column)));
+            }
+            for (row, column) in &changed[from..] {
+                self.note_change(*row, *column);
+            }
+            self.chunks[index] = saved.map(|(stamp, mut chunk)| {
+                chunk.stamp.set(stamp);
+                Box::new(chunk)
+            });
+        }
+        self.chunks.truncate(count);
+        self.row_count = self.chunks.iter().flatten().map(|chunk| chunk.used).sum();
+        changed
+    }
+
     /// Removes every cell of a row, and the row.
     pub fn remove_row(&mut self, row: i32) {
+        self.note_row_change(row);
         let Some((chunk_index, index)) = locate(row) else {
             return;
         };
@@ -218,6 +418,7 @@ impl SheetData {
             return;
         };
         if chunk.rows[index].take().is_some() {
+            chunk.stamp.forget();
             chunk.used -= 1;
             self.row_count -= 1;
             if chunk.used == 0 {
@@ -229,9 +430,6 @@ impl SheetData {
     /// Replaces the cells of a row. The row exists afterwards, even with no
     /// cells. If a column is given twice the last one stays.
     pub fn set_row(&mut self, row: i32, cells: impl IntoIterator<Item = (i32, Cell)>) {
-        let Some(row_data) = self.row_or_insert(row) else {
-            return;
-        };
         // Collected at its exact size: a row grown cell by cell from empty
         // starts with room for four, and a sheet with a million short rows
         // paid for that four times over.
@@ -252,7 +450,15 @@ impl SheetData {
             });
         }
         cells.shrink_to_fit();
-        *row_data = Row::from_cells(cells);
+        self.note_row_change(row);
+        if self.changes.since().is_some() {
+            for (column, _) in &cells {
+                self.note_change(row, *column);
+            }
+        }
+        if let Some(row_data) = self.row_or_insert(row) {
+            *row_data = Row::from_cells(cells);
+        }
     }
 }
 

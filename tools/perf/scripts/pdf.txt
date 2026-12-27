@@ -1,0 +1,10 @@
+# PDF：滚动，再查找
+resize 1280 800
+wait 2500
+bench 15 wheel 700 500 60
+key cmd-f
+wait 300
+type zzz
+bench 1 key enter
+blocks 1500
+bench 3 key enter

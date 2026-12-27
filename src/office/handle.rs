@@ -3,7 +3,7 @@
 //! the object-safe handle the shell keeps, implemented once for every
 //! `Entity<D: DocView>`.
 
-use super::{DocCommand, DocOpen, DocView, DocViewEvent, OfficeWindow, StatusLine};
+use super::{DocCommand, DocOpen, DocView, DocViewEvent, OfficeWindow, Snapshot, StatusLine};
 use gpui::*;
 use pureoffice_opc::Family;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ pub trait DocHandle {
     fn title(&self, cx: &App) -> SharedString;
     fn path(&self, cx: &App) -> Option<PathBuf>;
     fn dirty(&self, cx: &App) -> bool;
+    /// See [`crate::saving::Saver::when_done`].
+    fn when_saved(&self, then: crate::saving::Then, cx: &App) -> bool;
     fn modal_open(&self, cx: &App) -> bool;
     fn pending_editor_close(&self, window:&mut Window, cx:&mut App) -> bool;
     fn can_encrypt(&self, cx: &App) -> bool;
@@ -28,7 +30,8 @@ pub trait DocHandle {
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App);
     fn pdf_bytes(&self, window: &mut Window, cx: &mut App) -> Option<Vec<u8>>;
     fn ribbon(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
-    fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>>;
+    fn ribbon_look(&self, cx: &mut App) -> Option<crate::ribbon::Look>;
+    fn backup_snapshot(&self, cx: &App) -> Option<Snapshot>;
     fn backup_ext(&self, cx: &App) -> &'static str;
     fn status(&self, cx: &App) -> StatusLine;
     fn commands(&self, cx: &App) -> Vec<crate::ribbon::CmdInfo>;
@@ -51,6 +54,9 @@ impl<D: DocView> DocHandle for Entity<D> {
     }
     fn dirty(&self, cx: &App) -> bool {
         self.read(cx).dirty(cx)
+    }
+    fn when_saved(&self, then: crate::saving::Then, cx: &App) -> bool {
+        self.read(cx).saver().is_some_and(|s| s.when_done(then))
     }
     fn modal_open(&self, cx: &App) -> bool {
         self.read(cx).modal_open(cx)
@@ -84,7 +90,10 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn ribbon(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         self.update(cx, |d, cx| d.ribbon(window, cx))
     }
-    fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>> {
+    fn ribbon_look(&self, cx: &mut App) -> Option<crate::ribbon::Look> {
+        self.update(cx, |d, _| d.ribbon_look())
+    }
+    fn backup_snapshot(&self, cx: &App) -> Option<Snapshot> {
         // Recovery copies are plain files: none for a password-protected document.
         let d = self.read(cx);
         if d.recovery_sensitive(cx) { None } else { d.backup_snapshot(cx) }
@@ -127,8 +136,9 @@ impl<D: DocView> DocHandle for Entity<D> {
                     && !t.view.dirty(cx) && let Err(e)=super::discard_backup(&t.backup_id) {
                         this.show_toast(crate::localized_format!("无法清理恢复副本：{}", "Could not remove recovery copy: {}", e).into(),cx);
                     }
-                this.backup_list = super::backups();
-                this.restore_document_focus(Some(view.entity_id()), true, _window, cx);
+                this.list_backups(cx);
+                // The save may have taken a while: a field in use keeps the focus.
+                this.restore_document_focus(Some(view.entity_id()), false, _window, cx);
                 cx.notify();
             }
             DocViewEvent::Backstage => {
@@ -162,10 +172,40 @@ pub fn open_doc(family: Family, open: &DocOpen, window: &mut Window, cx: &mut Ap
     }
 }
 
-pub(crate) fn open_doc_checked(family: Family, open: &DocOpen, window: &mut Window, cx: &mut App) -> Result<Doc,String> {
-    if family==Family::Writer && matches!(open,DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. }) {
-        let prepared=crate::writer::WriterView::prepare_file_open(open).map_err(|e|e.message)?;
-        return Ok(Rc::new(cx.new(|cx|crate::writer::WriterView::from_prepared_file(prepared,window,cx))));
+/// A document read and parsed, which is all that takes long about opening
+/// one: made on any thread, then shown.
+pub enum Loaded {
+    Writer(Box<crate::writer::docview::PreparedWriterFile>),
+    Sheet(Box<Result<crate::sheet::SheetFile,String>>),
+    Slides(Box<Result<crate::slides::SlidesFile,String>>),
+    Markdown(Box<crate::mdview::MdFile>),
+    Pdf(Box<crate::pdfview::PdfFile>),
+    /// Not from a file: there is nothing to wait for.
+    Other(Family, DocOpen),
+}
+
+pub fn load(open: DocOpen) -> Result<Loaded,String> {
+    let (open,family)=open.prepare().map_err(|e|e.to_string())?;
+    Ok(match (family,&open) {
+        (Family::Markdown,DocOpen::File(p))=>Loaded::Markdown(Box::new(crate::mdview::MdFile::read(p))),
+        (Family::Pdf,DocOpen::File(p))=>Loaded::Pdf(Box::new(crate::pdfview::PdfFile::read(p))),
+        (_,DocOpen::File(_)|DocOpen::PreparedZip { .. }|DocOpen::DecryptedFile { .. })=>match family {
+            Family::Writer=>Loaded::Writer(Box::new(crate::writer::WriterView::prepare_file_open(&open).map_err(|e|e.message)?)),
+            Family::Sheet=>Loaded::Sheet(Box::new(crate::sheet::SheetFile::read(&open))),
+            Family::Slides=>Loaded::Slides(Box::new(crate::slides::SlidesFile::read(&open))),
+            Family::Markdown|Family::Pdf=>Loaded::Other(family,open),
+        },
+        _=>Loaded::Other(family,open),
+    })
+}
+
+pub fn show(loaded: Loaded, window: &mut Window, cx: &mut App) -> Doc {
+    match loaded {
+        Loaded::Writer(f)=>Rc::new(cx.new(|cx|crate::writer::WriterView::from_prepared_file(*f,window,cx))),
+        Loaded::Sheet(f)=>Rc::new(cx.new(|cx|crate::sheet::SheetView::from_file(*f,window,cx))),
+        Loaded::Slides(f)=>Rc::new(cx.new(|cx|crate::slides::SlidesView::from_file(*f,window,cx))),
+        Loaded::Markdown(f)=>Rc::new(cx.new(|cx|crate::mdview::MdView::from_file(*f,window,cx))),
+        Loaded::Pdf(f)=>Rc::new(cx.new(|cx|crate::pdfview::PdfView::from_file(*f,window,cx))),
+        Loaded::Other(family,open)=>open_doc(family,&open,window,cx),
     }
-    Ok(open_doc(family,open,window,cx))
 }

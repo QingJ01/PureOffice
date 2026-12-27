@@ -38,6 +38,11 @@ pub const TABLE_STYLES: [TableStyleDef; 8] = [
     def("GridTable6Colorful-Accent1", "网格表 6 彩色", "Grid table 6 colorful", 0x8EAADB, None, None, None, Some(0xD9E2F3)),
 ];
 
+/// The look of a table without lines, by the name of Word's own style for one. Not in the gallery.
+pub const PLAIN: &str = "TableNormal";
+
+pub fn is_plain(look: Option<&TableLook>) -> bool { look.is_some_and(|l| l.style == PLAIN) }
+
 pub fn table_style(id: &str) -> Option<&'static TableStyleDef> {
     TABLE_STYLES.iter().find(|d| d.id == id)
 }
@@ -55,9 +60,8 @@ pub struct CellLook {
 /// table's own `header_rows` / `header_col`; bands start on the first body
 /// row (column).
 pub fn cell_look(t: &Table, look: &TableLook, r: usize, c: usize) -> CellLook {
-    let Some(d) = table_style(&look.style) else { return CellLook::default() };
-    let header = r < t.header_rows;
-    let first_col = t.header_col && c == 0;
+    let (header, first_col) = (r < t.header_rows, t.header_col && c == 0);
+    let Some(d) = table_style(&look.style) else { return CellLook { bold: look.style == PLAIN && (header || first_col), ..Default::default() } };
     let total = look.last_row && r + 1 == t.rows.len() && r >= t.header_rows.max(1);
     let body_r = r.saturating_sub(t.header_rows);
     let body_c = c.saturating_sub(usize::from(t.header_col));

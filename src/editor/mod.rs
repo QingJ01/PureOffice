@@ -8,6 +8,7 @@ mod drag;
 pub mod emoji;
 mod emoji_picker;
 mod file;
+pub mod field;
 mod find;
 mod gap;
 mod grid;

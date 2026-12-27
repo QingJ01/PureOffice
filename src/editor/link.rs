@@ -480,7 +480,7 @@ impl Editor {
                 .on_hover(cx.listener(|e, h: &bool, _, cx| e.card_over(2, *h, cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(menu_item("lc-copy", "globe", crate::settings::text("复制原始网页链接")).on_click(cx.listener(move |e, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
+                    crate::clipboard::write_text(u.clone(), cx);
                     e.link_ui.more = false;
                     e.toast_kind(ToastKind::Success, crate::settings::text("链接已复制到剪贴板"), cx);
                 })))

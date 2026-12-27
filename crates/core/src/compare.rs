@@ -386,7 +386,7 @@ mod tests {
         let note = |t: &str| InlineKind::Note(NoteBody { end: false, body: RichText::plain(t) });
         let latex = |t: &str| InlineKind::Equation(t.into());
         let with = |kind: InlineKind, tail: &str| { let mut b = Block::text("The rate applies"); b.text.append(&object(kind)); b.text.append(&RichText::plain(tail)); b };
-        let alone = |kind: InlineKind| Block { text: object(kind), ..Block::text("") };
+        let alone = |kind: InlineKind| Block::new(BlockKind::Text, object(kind));
         let doc = |b: Vec<Block>| Document { blocks: [vec![Block::text("Same.")], b, vec![Block::text("End.")]].concat(), ..Default::default() };
         let said = |d: &Document| d.blocks.iter().flat_map(|b| b.text.spans()).filter_map(|(_, m)| m.inline.as_ref().map(payload)).collect::<Vec<_>>();
         let run = |a: Vec<Block>, b: Vec<Block>| {
@@ -475,7 +475,8 @@ mod tests {
         }
         // A format change still pending in text that is new, or gone.
         let mut pending = block(&middles[9]);
-        pending.text.update_marks(0..pending.text.len(), |m| m.format_revision = Some(RunFormatRevision { metadata: RevisionMetadata { id: "3".into(), author: "Ann".into(), date: "2026-12-21T00:00:00Z".into() }, previous: Box::new(Marks { bold: true, ..Default::default() }) }));
+        let len = pending.text.len();
+        pending.text.update_marks(0..len, |m| m.format_revision = Some(RunFormatRevision { metadata: RevisionMetadata { id: "3".into(), author: "Ann".into(), date: "2026-12-21T00:00:00Z".into() }, previous: Box::new(Marks { bold: true, ..Default::default() }) }));
         for (a, b) in [(vec![], vec![pending.clone()]), (vec![pending.clone()], vec![]), (vec![pending.clone()], vec![block(&middles[1])])] {
             let r = compare(&doc(a), &doc(b), "Bo", "").doc;
             assert!(crate::docx::import(&crate::docx::export(&r, &Default::default()).bytes, &Default::default()).is_ok());

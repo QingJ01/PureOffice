@@ -43,7 +43,7 @@ use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 use pureoffice_opc::{Family, FileKind};
-use pureoffice_slides::{Kind, Para, Presentation, Run, Shape, Slide, TextBody, TransitionKind};
+use pureoffice_slides::{Kind, Para, Presentation, Run, Shape, Shared, Slide, TextBody, TransitionKind};
 use pureoffice_slides::freeform::{Geometry, Handle, Segment};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -81,6 +81,8 @@ impl Drag {
 
 pub struct SlidesView {
     pub pres: Presentation,
+    /// The thumbnail rail's scroll position.
+    rail_scroll: ScrollHandle,
     pub current: usize,
     pub selected: Option<usize>,
     /// Extra selected shapes (shift-click / 框选); `selected` stays the primary.
@@ -91,8 +93,7 @@ pub struct SlidesView {
     path: Option<PathBuf>,
     title: String,
     pub dirty: bool,
-    save_pending: bool,
-    save_fingerprint: Option<crate::save_conflict::FileFingerprint>,
+    saver: crate::saving::Saver,
     focus: FocusHandle,
     field: Entity<TextField>,
     editing: bool,
@@ -199,7 +200,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, rich: None, ext: Default::default(), edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None, show_window: None, advance_token: 0, link_dialog: None, footer_dialog: None, sorter: false, ink: Default::default(), rehearsal: None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, rail_scroll: ScrollHandle::new(), master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, saver: Default::default(), focus: cx.focus_handle(), field, editing: false, rich: None, ext: Default::default(), edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None, show_window: None, advance_token: 0, link_dialog: None, footer_dialog: None, sorter: false, ink: Default::default(), rehearsal: None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -220,6 +221,7 @@ impl SlidesView {
                 changed = false;
             }
         } else if let Some(s) = self.pres.slides.get_mut(self.current) {
+            let s = &mut **s;
             s.animations.reconcile(&s.shapes);
             s.dirty = true;
         }
@@ -676,6 +678,18 @@ impl SlidesView {
         if let Some(s) = self.shape_mut() { s.freeform = Some(g); s.restyled = true; s.dirty = true; }
         self.note = None;
         self.changed(cx);
+    }
+
+    /// 节 headers go above the first slide of each section, and 默认节 above
+    /// the slides before the first one.
+    fn has_sections(&self) -> bool { self.pres.slides.iter().any(|s| s.section.is_some()) }
+
+    /// The room each thumbnail takes in the rail, with the 节 header above it.
+    fn thumb_heights(&self, window: &Window) -> Vec<f32> {
+        let line = crate::ui::line_h(11., window);
+        let thumb = (THUMB_W * self.pres.size.1 as f32 / self.pres.size.0 as f32 + 6.).max(line) + 12.;
+        let sections = self.has_sections();
+        self.pres.slides.iter().enumerate().map(|(i, s)| if sections && (i == 0 || s.section.is_some()) { thumb + line + 10. } else { thumb }).collect()
     }
 
     pub fn image(&mut self, part: &str) -> Option<Arc<RenderImage>> {
@@ -1393,44 +1407,6 @@ impl SlidesView {
         crate::compatibility::request(self,path,window,cx);
     }
 
-    fn save_approved(&mut self, path: PathBuf, target: crate::save_conflict::SaveTarget, cx: &mut Context<Self>) {
-        if self.gradient_pending(cx)||self.smartart_pending(cx)||self.chart_editor_pending(cx) {return;}
-        if self.finish_col_drag() {self.changed(cx);}
-        self.finish_curve_drag();
-        let kind = FileKind::from_ext(path.extension().and_then(|e| e.to_str()).unwrap_or(""));
-        let ppt = kind == FileKind::Ppt;
-        fn diagrams(shapes: &[Shape]) -> bool { shapes.iter().any(|s|matches!(s.kind,Kind::Chart|Kind::SmartArt) || diagrams(&s.children)) }
-        if ppt && self.pres.slides.iter().any(|s|diagrams(&s.shapes)) { self.note=Some("图表和 SmartArt 请另存为 .pptx / Save charts and SmartArt as .pptx".into()); cx.notify(); return; }
-        let bytes = match self.pres.save_as(kind) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.note = Some(crate::localized_format!("无法保存：{}", "Cannot save: {}", e).into());
-                cx.notify();
-                return;
-            }
-        };
-        let password=self.protection.output_password(kind);
-        let bytes = crate::crypt::seal(bytes, password);
-        if let Err(e) = self.protection.authorize_save(&path, kind) {
-            self.note = Some(e.into());
-            cx.notify();
-            return;
-        }
-        match target.write(&path, &bytes) {
-            Ok(fingerprint) => {
-                if let Err(e) = self.protection.saved(&path, kind) { self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
-                self.save_fingerprint = fingerprint;
-                self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.path = Some(path);
-                self.dirty = false;
-                self.note = None;
-                cx.emit(DocViewEvent::Saved);
-            }
-            Err(e) => self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()),
-        }
-        cx.notify();
-    }
-
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.chart_editor.is_some(){if ev.keystroke.key=="escape"{self.chart_editor_escape(window,cx);}cx.stop_propagation();return;}
         if let Some(dialog)=&self.smartart_editor {let text_focused=dialog.text_focused(window,cx);if ev.keystroke.key=="escape"{if !text_focused{self.smartart_escape(window,cx);}cx.stop_propagation();return;}let text_input=text_focused&&ev.keystroke.key_char.is_some()&&!ev.keystroke.modifiers.platform&&!ev.keystroke.modifiers.control;if !text_input{cx.stop_propagation();}return;}
@@ -1532,10 +1508,31 @@ impl crate::compatibility::CompatibleSave for SlidesView {
         self.pres.compatibility_report(kind)
     }
 
-    fn save_pending(&self) -> bool {self.save_pending}
-    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn save_fingerprint(&self) -> Option<crate::save_conflict::FileFingerprint> {self.save_fingerprint}
-    fn write_approved(&mut self,path:PathBuf,target:crate::save_conflict::SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
+    type Extra=();
+    fn saver_mut(&mut self) -> &mut crate::saving::Saver {&mut self.saver}
+    fn edited(&mut self) -> &mut bool {&mut self.dirty}
+    fn protection(&mut self) -> Option<&mut crate::crypt::ProtectionState> {Some(&mut self.protection)}
+
+    fn copy_to_save(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> Option<crate::saving::Job<()>> {
+        if self.gradient_pending(cx)||self.smartart_pending(cx)||self.chart_editor_pending(cx) {return None;}
+        if self.finish_col_drag() {self.changed(cx);}
+        self.finish_curve_drag();
+        let kind = FileKind::from_ext(path.extension().and_then(|e| e.to_str()).unwrap_or(""));
+        fn diagrams(shapes: &[Shape]) -> bool { shapes.iter().any(|s|matches!(s.kind,Kind::Chart|Kind::SmartArt) || diagrams(&s.children)) }
+        if kind == FileKind::Ppt && self.pres.slides.iter().any(|s|diagrams(&s.shapes)) { self.note=Some("图表和 SmartArt 请另存为 .pptx / Save charts and SmartArt as .pptx".into()); return None; }
+        self.note = None;
+        let mut pres = self.pres.clone();
+        Some(crate::saving::Job { kind, protection: Some(self.protection.clone()), build: Box::new(move || pres.save_as(kind).map(|b| (b, ()))) })
+    }
+
+    fn save_done(&mut self, path: PathBuf, _: (), _cx: &mut Context<Self>) {
+        self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.path = Some(path);
+    }
+
+    fn save_failed(&mut self, e: &str, _cx: &mut Context<Self>) {
+        self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into());
+    }
 }
 
 impl Focusable for SlidesView {
@@ -1545,6 +1542,89 @@ impl Focusable for SlidesView {
 }
 
 impl EventEmitter<DocViewEvent> for SlidesView {}
+
+/// A file read and parsed: what [`SlidesView`] opens, made on any thread.
+pub(crate) struct SlidesFile {
+    path: PathBuf,
+    opened: crate::crypt::OpenedBytes,
+    kind: pureoffice_opc::FileKind,
+    /// The presentation, whether it opens as a show, and what the import of
+    /// another format left out.
+    loaded: Result<(Presentation, bool, Option<Vec<String>>), String>,
+}
+
+impl SlidesFile {
+    /// `Err`: the file could not be read.
+    pub(crate) fn read(open: &DocOpen) -> Result<Self, String> {
+        let (path, opened) = crate::office::read_docopen_file(open).map_err(|e| e.to_string())?;
+        let bytes = opened.bytes.as_slice();
+        let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        let loaded = match kind {
+            pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(bytes).map(|pres| (pres, false, None)).map_err(|e| e.to_string()),
+            pureoffice_opc::FileKind::Odp => pureoffice_slides::odp::import(bytes).map(|(pres, warnings)| (pres, false, Some(warnings))),
+            pureoffice_opc::FileKind::Potx => Presentation::open(bytes).map(|mut pres| {
+                pres.copy_from_template();
+                (pres, false, None)
+            }).map_err(|e| e.to_string()),
+            k => Presentation::open(bytes).map(|pres| (pres, k == pureoffice_opc::FileKind::Ppsx, None)).map_err(|e| e.to_string()),
+        };
+        Ok(SlidesFile { path, opened, kind, loaded })
+    }
+}
+
+fn blank_title() -> String { crate::settings::tr("演示文稿1", "Presentation 1").to_string() }
+
+impl SlidesView {
+    pub(crate) fn from_file(file: Result<SlidesFile, String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let SlidesFile { path: p, opened, kind, loaded } = match file {
+            Ok(file) => file,
+            Err(e) => { let mut v = Self::build(Presentation::new(), None, blank_title(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
+        };
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank_title);
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+        let decrypted = opened.protected_origin.is_some();
+        let converted = matches!(kind, pureoffice_opc::FileKind::Odp | pureoffice_opc::FileKind::Potx);
+        let converted_title = || {
+            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Presentation".into());
+            format!("{stem}.pptx")
+        };
+        match loaded {
+            Ok((pres, show, warnings)) => {
+                // .dps saves as .ppt (same format, PowerPoint's name).
+                let keep = !converted && !ext.eq_ignore_ascii_case("dps");
+                let title = if converted { converted_title() } else { name };
+                let mut v = Self::build(pres, keep.then(|| p.clone()), title, window, cx);
+                v.saver = crate::saving::Saver::opened(opened.fingerprint);
+                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                if show {
+                    v.show = Some(0);
+                }
+                if kind == pureoffice_opc::FileKind::Odp {
+                    let mut note = vec![crate::settings::tr("兼容模式：ODP 已导入为新的 PPTX 副本，原文件不会被覆盖。", "Compatibility mode: ODP was imported as a new PPTX copy; the source will not be overwritten.").to_string()];
+                    if let Some(warnings) = warnings {
+                        note.extend(warnings.iter().take(8).cloned());
+                        if warnings.len() > 8 {
+                            note.push(format!("…and {} more import warnings", warnings.len() - 8));
+                        }
+                    }
+                    v.note = Some(note.join(" · ").into());
+                } else if kind == pureoffice_opc::FileKind::Potx {
+                    v.note = Some(crate::settings::tr("模板已作为新演示文稿打开；原 POTX 不会被修改。", "Template opened as a new presentation copy; the original POTX is unchanged.").into());
+                } else if decrypted {
+                    v.note = Some(crate::crypt::opened_note().into());
+                }
+                v
+            }
+            Err(e) => {
+                let title = if converted { converted_title() } else { name };
+                let mut v = Self::build(Presentation::new(), None, title, window, cx);
+                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
+                v
+            }
+        }
+    }
+}
 
 impl DocView for SlidesView {
     const FAMILY: Family = Family::Slides;
@@ -1561,74 +1641,13 @@ impl DocView for SlidesView {
             cx.notify();
         }
     }
-    fn modal_open(&self, _cx: &App) -> bool { self.ext_modal()||self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some()||self.show.is_some() }
+    fn modal_open(&self, _cx: &App) -> bool { self.ext_modal()||self.saver.pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some()||self.show.is_some() }
     fn pending_editor_close(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{if let Some(dialog)=&mut self.smartart_editor{dialog.error=Some("Apply or cancel the SmartArt editor before closing this tab or window".into());window.focus(&self.focus);cx.notify();true}else if self.chart_editor_pending(cx){window.focus(&self.focus);true}else{false}}
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let blank = || crate::settings::tr("演示文稿1", "Presentation 1").to_string();
+        let blank = blank_title;
         match open {
-            DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => {
-                let (p, opened) = match crate::office::read_docopen_file(open) {
-                    Ok(file) => file,
-                    Err(e) => { let mut v = Self::build(Presentation::new(), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
-                };
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-                {
-                    let bytes = opened.bytes.as_slice();
-                    let decrypted = opened.protected_origin.is_some();
-                        let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, &ext));
-                        let loaded: Result<(Presentation, bool, Option<Vec<String>>), String> = match kind {
-                            pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(bytes).map(|pres| (pres, false, None)).map_err(|e| e.to_string()),
-                            pureoffice_opc::FileKind::Odp => pureoffice_slides::odp::import(bytes).map(|(pres, warnings)| (pres, false, Some(warnings))),
-                            pureoffice_opc::FileKind::Potx => Presentation::open(bytes).map(|mut pres| {
-                                pres.copy_from_template();
-                                (pres, false, None)
-                            }).map_err(|e| e.to_string()),
-                            k => Presentation::open(bytes).map(|pres| (pres, k == pureoffice_opc::FileKind::Ppsx, None)).map_err(|e| e.to_string()),
-                        };
-                        let converted = matches!(kind, pureoffice_opc::FileKind::Odp | pureoffice_opc::FileKind::Potx);
-                        let converted_title = || {
-                            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Presentation".into());
-                            format!("{stem}.pptx")
-                        };
-                        match loaded {
-                            Ok((pres, show, warnings)) => {
-                                // .dps saves as .ppt (same format, PowerPoint's name).
-                                let keep = !converted && !ext.eq_ignore_ascii_case("dps");
-                                let title = if converted { converted_title() } else { name };
-                                let mut v = Self::build(pres, keep.then(|| p.clone()), title, window, cx);
-                                v.save_fingerprint = opened.fingerprint;
-                                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
-                                if show {
-                                    v.show = Some(0);
-                                }
-                                if kind == pureoffice_opc::FileKind::Odp {
-                                    let mut note = vec![crate::settings::tr("兼容模式：ODP 已导入为新的 PPTX 副本，原文件不会被覆盖。", "Compatibility mode: ODP was imported as a new PPTX copy; the source will not be overwritten.").to_string()];
-                                    if let Some(warnings) = warnings {
-                                        note.extend(warnings.iter().take(8).cloned());
-                                        if warnings.len() > 8 {
-                                            note.push(format!("…and {} more import warnings", warnings.len() - 8));
-                                        }
-                                    }
-                                    v.note = Some(note.join(" · ").into());
-                                } else if kind == pureoffice_opc::FileKind::Potx {
-                                    v.note = Some(crate::settings::tr("模板已作为新演示文稿打开；原 POTX 不会被修改。", "Template opened as a new presentation copy; the original POTX is unchanged.").into());
-                                } else if decrypted {
-                                    v.note = Some(crate::crypt::opened_note().into());
-                                }
-                                v
-                            }
-                            Err(e) => {
-                                let title = if converted { converted_title() } else { name };
-                                let mut v = Self::build(Presentation::new(), None, title, window, cx);
-                                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
-                                v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
-                                v
-                            }
-                        }
-                }
-            }
+            DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => Self::from_file(SlidesFile::read(open), window, cx),
             DocOpen::Backup(meta, bytes) => {
                 let mut v = Self::build(Presentation::open(bytes).unwrap_or_default(), meta.path.clone(), meta.title.clone(), window, cx);
                 v.dirty = true;
@@ -1647,14 +1666,17 @@ impl DocView for SlidesView {
     }
 
     fn dirty(&self, _cx: &App) -> bool {
-        self.dirty
+        self.dirty || self.saver.unsaved()
     }
 
+    fn saver(&self) -> Option<&crate::saving::Saver> { Some(&self.saver) }
+
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_pending {return;}
+        if self.saver.pending {return;}
         if self.gradient_pending(cx)||self.smartart_pending(cx)||self.chart_editor_pending(cx) {return;}
         self.end_edit(window, cx);
         if self.editing { return; }
+        if !as_copy && self.saver.again() {return;}
         let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(FileKind::from_ext(p.extension().and_then(|e|e.to_str()).unwrap_or(""))).is_none());
         if !as_copy && !protected_target && let Some(p) = self.path.clone() {
             return self.save_to(p, window, cx);
@@ -1678,7 +1700,7 @@ impl DocView for SlidesView {
             self.show.is_some(),
             self.editing,
             self.has_focused_text_field(window,cx),
-            self.ext_modal()||self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),
+            self.ext_modal()||self.saver.pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),
         );
         match command {
             DocCommand::Undo if history_allowed=>self.undo(cx),
@@ -1708,9 +1730,12 @@ impl DocView for SlidesView {
         Some(div().relative().on_mouse_down(MouseButton::Left,cx.listener(|v,_,window,cx|if !window.default_prevented() {if !v.focus.contains_focused(window,cx) {window.focus(&v.focus);}window.prevent_default();})).child(ribbon).when(self.ext_modal()||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
     }
 
-    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+    fn ribbon_look(&mut self) -> Option<crate::ribbon::Look> { Some(ribbon::ribbon().look(self)) }
+
+    fn backup_snapshot(&self, _cx: &App) -> Option<crate::office::Snapshot> {
         if self.protection.sensitive() { return None; }
-        self.col_drag.as_ref().map_or(&self.pres,|d|&d.before).clone().save().ok()
+        let mut pres=self.col_drag.as_ref().map_or(&self.pres,|d|&d.before).clone();
+        Some(Box::new(move||pres.save().ok()))
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -1871,7 +1896,11 @@ impl Render for SlidesView {
                     .into_any_element());
             }
         } else {
-            thumbs = (0..n)
+            // Only the thumbnails in sight are drawn, with room for the others.
+            let heights = self.thumb_heights(window);
+            let near = crate::ui::in_sight(&heights, 6., 0., -f32::from(self.rail_scroll.offset().y), vp.height.into());
+            let room = |h: &[f32]| div().h(px(h.iter().sum())).into_any_element();
+            thumbs = near.clone()
                 .map(|i| {
                     let ts = THUMB_W / sw;
                     let on = i == self.current;
@@ -1897,12 +1926,10 @@ impl Render for SlidesView {
                         .into_any_element()
                 })
                 .collect();
-            // 节 headers above the first slide of each section (and 默认节 for
-            // slides before the first one).
-            if self.pres.slides.iter().any(|s| s.section.is_some()) {
+            if self.has_sections() {
                 let header = |i: usize, name: String| div().id(("slide-section", i)).px(px(10.)).pt(px(8.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(fluent::text_secondary()).truncate().child(name).into_any_element();
                 let mut out = Vec::with_capacity(thumbs.len() + 4);
-                for (i, t) in std::mem::take(&mut thumbs).into_iter().enumerate() {
+                for (i, t) in near.clone().zip(std::mem::take(&mut thumbs)) {
                     match &self.pres.slides[i].section {
                         Some((name, _)) => out.push(header(i, name.clone())),
                         None if i == 0 => out.push(header(i, crate::settings::tr("默认节", "Default section").into())),
@@ -1912,6 +1939,8 @@ impl Render for SlidesView {
                 }
                 thumbs = out;
             }
+            thumbs.insert(0, room(&heights[..near.start]));
+            thumbs.push(room(&heights[near.end..]));
         }
         let close_master = div()
             .id("close-master-view")
@@ -1926,7 +1955,7 @@ impl Render for SlidesView {
             .cursor_pointer()
             .child(crate::settings::tr("关闭母版视图", "Close Master View"))
             .on_click(cx.listener(|v, _, window, cx| v.close_master_view(window, cx)));
-        let rail = div().id("slide-rail").w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).py(px(6.)).when(self.master_mode, |d| d.child(close_master)).children(thumbs);
+        let rail = div().id("slide-rail").track_scroll(&self.rail_scroll).w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).py(px(6.)).when(self.master_mode, |d| d.child(close_master)).children(thumbs);
         // The canvas with selection chrome.
         let master_part = self.master_part.clone();
         let mut canvas = if self.master_mode {
@@ -2332,7 +2361,7 @@ impl Render for SlidesView {
     }
 }
 
-fn slides_equal(a: &[Slide], b: &[Slide]) -> bool {
+fn slides_equal(a: &[Shared<Slide>], b: &[Shared<Slide>]) -> bool {
     fn shape_equal(p: &Shape, q: &Shape) -> bool {
         (p.x, p.y, p.w, p.h) == (q.x, q.y, q.w, q.h)
             && p.text == q.text && p.fill == q.fill && p.line == q.line && p.rot == q.rot
@@ -2342,7 +2371,7 @@ fn slides_equal(a: &[Slide], b: &[Slide]) -> bool {
             && p.path == q.path && p.freeform == q.freeform && p.children.len() == q.children.len()
             && p.children.iter().zip(&q.children).all(|(a, b)| shape_equal(a, b))
     }
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.animations.effects==y.animations.effects&&x.animations.warnings==y.animations.warnings&&x.shapes.len() == y.shapes.len() && x.shapes.iter().zip(&y.shapes).all(|(p, q)| shape_equal(p, q)))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Shared::same(x, y) || x.animations.effects==y.animations.effects&&x.animations.warnings==y.animations.warnings&&x.shapes.len() == y.shapes.len() && x.shapes.iter().zip(&y.shapes).all(|(p, q)| shape_equal(p, q)))
 }
 
 /// Records the canvas origin each paint (mouse positions are window-based).
@@ -2379,5 +2408,46 @@ mod rotation_tests {
             assert!((drag.degrees(at(angle+45.),false).unwrap()-(angle+45.).rem_euclid(360.)).abs()<0.001);
             assert!((drag.degrees(at(angle+43.),true).unwrap()-(angle+45.).rem_euclid(360.)).abs()<0.001);
         }}}
+    }
+}
+
+#[cfg(test)]
+mod rail_tests {
+    use super::SlidesView;
+    use gpui::{TestAppContext, VisualTestContext, point, px, size};
+
+    /// The rail draws the thumbnails in sight, where drawing all of them put
+    /// them: under 节 headers, and once slides are gone from under the view.
+    #[gpui::test]
+    fn the_rail_draws_the_thumbnails_in_sight(cx: &mut TestAppContext) {
+        let mut pres = pureoffice_slides::Presentation::new();
+        for _ in 1..120 { pres.add_slide(None, None); }
+        for i in [3, 4, 40, 41, 42, 90] { pres.set_section(i, Some("Part")); }
+        let (view, cx) = cx.add_window_view(|window, cx| SlidesView::build(pres, None, "rail".into(), window, cx));
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, app| window.draw(app).clear());
+        let check = |cx: &mut VisualTestContext, top: f32| {
+            draw(cx);
+            let (heights, rail, offset) = view.update_in(cx, |v, window, _| (v.thumb_heights(window), v.rail_scroll.bounds(), f32::from(v.rail_scroll.offset().y)));
+            let (mut bottom, mut drawn) = (f32::from(rail.top()) + 6. + offset, 0);
+            for (i, h) in heights.iter().enumerate() {
+                bottom += h;
+                // Bounds of slides an earlier frame drew stay listed.
+                let at = cx.debug_bounds(Box::leak(format!("slide-thumb-{i}").into_boxed_str()));
+                let here = at.is_some_and(|at| (f32::from(at.bottom()) - bottom).abs() < 1.5);
+                drawn += here as usize;
+                assert!(here || bottom <= f32::from(rail.top()) || bottom - h >= f32::from(rail.bottom()), "slide {i} at {top}: {at:?}, not {bottom}");
+            }
+            assert!((5..16).contains(&drawn), "{drawn} at {top}");
+            view.update(cx, |v, _| f32::from(v.rail_scroll.max_offset().height))
+        };
+        let end = check(cx, 0.);
+        assert!(end > 120. * 100.);
+        for top in [150., 400., 4300., 9700., end] {
+            view.update(cx, |v, cx| { v.rail_scroll.set_offset(point(px(0.), px(-top))); cx.notify(); });
+            assert_eq!(check(cx, top), end, "the rail is as long wherever it is");
+        }
+        view.update(cx, |v, cx| { v.pres.slides.truncate(30); cx.notify(); });
+        assert!(check(cx, end) < end);
     }
 }

@@ -67,10 +67,12 @@ impl PdfView {
         self.pdf=s.pdf;self.annots=s.annots;self.new_annots=s.new_annots;self.removed_annots=s.removed_annots;self.forms=s.forms;self.form_edits=s.form_edits;self.rot=s.rot;self.gone=s.gone;self.order=s.order;
         self.bookmarks=self.pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
         if structural {
-            self.generation=self.generation.wrapping_add(1);self.pending.clear();self.cache.clear();self.chars.clear();self.hits.clear();self.query.clear();self.hit=0;
+            self.generation=self.generation.wrapping_add(1);self.pending.clear();self.cache.clear();self.chars.clear();self.forget_text();
         }
         self.sel=None;self.menu=None;self.active_form=None;self.form_menu=None;self.dragging=false;self.drag_at=None;self.thumb_drag=None;self.thumb_target=None;
-        self.changed=self.snapshot().as_deref()!=self.saved_pdf.as_ref().map(Pdf::bytes);
+        // A save being written may hold what this takes back.
+        self.changed=self.saver.running()||self.snapshot().as_deref()!=self.saved_pdf.as_ref().map(Pdf::bytes);
+        if !self.changed {self.saver.unchanged();}
         self.note=None;
         cx.emit(DocViewEvent::Changed);cx.notify();
     }

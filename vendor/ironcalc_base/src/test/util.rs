@@ -1,11 +1,55 @@
 #![allow(clippy::unwrap_used)]
+#![allow(clippy::panic)]
 
+use std::sync::mpsc;
+use std::time::Duration;
+
+use crate::cell::CellValue;
 use crate::expressions::types::{Area, CellReferenceIndex};
 use crate::model::Model;
 use crate::types::Cell;
 
 pub fn new_empty_model<'a>() -> Model<'a> {
     Model::new_empty("model", "en", "UTC", "en").unwrap()
+}
+
+/// The results of the formulas, each calculated on a thread of its own. Fails
+/// if one of them takes longer than ten seconds: it would take forever.
+pub fn evaluate_in_time(formulas: &[String]) -> Vec<CellValue> {
+    let running: Vec<_> = formulas
+        .iter()
+        .map(|formula| {
+            let (done, result) = mpsc::channel();
+            let formula = formula.clone();
+            std::thread::spawn(move || {
+                let mut model = new_empty_model();
+                model._set("A1", &formula);
+                model.evaluate();
+                done.send(model.get_cell_value_by_index(0, 1, 1).unwrap())
+            });
+            result
+        })
+        .collect();
+    let wait = Duration::from_secs(10);
+    running
+        .iter()
+        .zip(formulas)
+        .map(|(result, formula)| match result.recv_timeout(wait) {
+            Ok(value) => value,
+            Err(error) => panic!("{formula} gives no result: {error}"),
+        })
+        .collect()
+}
+
+pub fn assert_values_in_time(cases: &[(&str, f64)]) {
+    let formulas: Vec<_> = cases.iter().map(|(formula, _)| formula.to_string()).collect();
+    for ((formula, expected), value) in cases.iter().zip(evaluate_in_time(&formulas)) {
+        let CellValue::Number(value) = value else {
+            panic!("{formula} gives {value:?}")
+        };
+        let error = (value - expected).abs();
+        assert!(error <= 1e-12 * expected.abs(), "{formula} gives {value:e}, not {expected:e}");
+    }
 }
 
 impl<'a> Model<'a> {

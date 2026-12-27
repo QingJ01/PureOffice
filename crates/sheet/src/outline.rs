@@ -199,12 +199,13 @@ fn set_outline_pr(xml: &str, el: Option<&str>) -> String {
 }
 
 /// Saving: rewrite the outline attributes of sheets that have (or had) any.
-pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
+pub(crate) fn apply(pkg: &mut Package, wb: &Workbook, rows: &mut crate::cells::Rows) {
     let Some(main) = pkg.main_part() else { return };
     for (name, part) in crate::preserve::sheet_parts(pkg, &main) {
         let (now, was) = (wb.x.sheet(&name).outline, wb.x_orig.sheet(&name).outline);
         if now.is_empty() && was.is_empty() && (now.above, now.left) == (was.above, was.left) { continue }
         let Some(sheet) = wb.sheet_names().iter().position(|n| *n == name).map(|i| i as u32) else { continue };
+        if !(now.is_empty() && was.is_empty()) { rows.put(pkg, &part); }
         let Some(mut xml) = pkg.text(&part) else { continue };
         if (now.above, now.left) != (was.above, was.left) {
             let el = (now.above || now.left).then(|| format!("<outlinePr{}{}/>", if now.above { " summaryBelow=\"0\"" } else { "" }, if now.left { " summaryRight=\"0\"" } else { "" }));

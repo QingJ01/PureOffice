@@ -331,7 +331,7 @@ fn read_locks(xml: &str, xfs: &[CellLock]) -> Vec<(Rect, CellLock)> {
 }
 
 /// Reading: protection of every sheet and of the workbook.
-pub(crate) fn read(pkg: &Package, x: &mut Ext) {
+pub(crate) fn read(pkg: &Package, aside: &crate::cells::Aside, x: &mut Ext) {
     let Some(main) = pkg.main_part() else { return };
     if let Some(root) = pkg.text(&main).and_then(|t| parse(&t)) && let Some(p) = root.child("workbookProtection") {
         let (structure, windows) = (flag(p.attr("lockStructure"), false), flag(p.attr("lockWindows"), false));
@@ -347,7 +347,7 @@ pub(crate) fn read(pkg: &Package, x: &mut Ext) {
             let protected = std::array::from_fn(|i| flag(p.attr(OPTIONS[i].0), OPTIONS[i].3));
             x.sheet_mut(&name).protection = Some(SheetProtection { password: Password::read(p, ""), protected });
         }
-        if any_lock { let locks = read_locks(&xml, &xfs); if !locks.is_empty() { x.sheet_mut(&name).locks = locks; } }
+        if any_lock && let Some(xml) = aside.text(pkg, &part) { let locks = read_locks(&xml, &xfs); if !locks.is_empty() { x.sheet_mut(&name).locks = locks; } }
     }
 }
 
@@ -477,7 +477,7 @@ fn render(xml: &str, plan: &Plan, xf: &dyn Fn(Want) -> u32) -> String {
 
 /// Saving: protection elements that changed, and the cell locks (always,
 /// as IronCalc's styles drop them).
-pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
+pub(crate) fn apply(pkg: &mut Package, wb: &Workbook, rows: &mut crate::cells::Rows) {
     let Some(main) = pkg.main_part() else { return };
     if wb.x.book.protection != wb.x_orig.book.protection && let Some(xml) = pkg.text(&main) {
         let el = wb.x.book.protection.as_ref().map(|p| format!("<workbookProtection{}{}{}/>", p.password.attrs("workbook"), if p.structure { " lockStructure=\"1\"" } else { "" }, if p.windows { " lockWindows=\"1\"" } else { "" }));
@@ -494,6 +494,7 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
     let Some(styles) = styles_part(pkg) else { return };
     let Some(sxml) = pkg.text(&styles) else { return };
     let Some((span, mut xfs)) = cell_xfs(&sxml) else { return };
+    for (_, part) in &parts { rows.put(pkg, part); }
     let plans: Vec<(String, String, Plan)> = parts.iter().filter_map(|(name, part)| {
         let xml = pkg.text(part)?;
         let locks = wb.x.sheets.get(name).map(|s| s.locks.as_slice()).unwrap_or_default();

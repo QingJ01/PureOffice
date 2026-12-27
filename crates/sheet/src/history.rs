@@ -1,5 +1,5 @@
-use crate::{LANG, Workbook, UserModel, CellComment, charts::ChartObject, data_validation::DataValidation, pagesetup::PageSetup, pivot::Pivot, autofilter::AutoFilter};
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::{LANG, Workbook, CellComment, calc, charts::ChartObject, data_validation::DataValidation, pagesetup::PageSetup, pivot::Pivot, autofilter::AutoFilter};
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
 
 const MAX_ACTIONS: usize = 100;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -18,9 +18,9 @@ impl Workbook {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct WorkbookSnapshot {
-    model: Vec<u8>,
+/// What a workbook has besides IronCalc's model.
+#[derive(Clone, PartialEq)]
+struct Extras {
     charts: Vec<ChartObject>,
     pivots: Vec<Pivot>,
     filters: HashMap<String, AutoFilter>,
@@ -33,51 +33,72 @@ pub(crate) struct WorkbookSnapshot {
     /// Sheets whose notes are read-only; renaming or deleting a sheet changes it.
     comments_locked: HashSet<String>,
     x: crate::ext::Ext,
+}
+
+impl Extras {
+    fn of(wb: &Workbook) -> Self {
+        Self {
+            charts: wb.charts.clone(), pivots: wb.pivots.clone(), filters: wb.filters.clone(),
+            print: wb.print.clone(), print_dirty: wb.print_dirty.clone(),
+            validations: wb.validations.clone(), validation_dirty: wb.validation_dirty.clone(),
+            comments: wb.comments.clone(), comments_dirty: wb.comments_dirty.clone(), comments_locked: wb.comments_locked.clone(),
+            x: wb.x.clone(),
+        }
+    }
+
+    fn are_of(&self, wb: &Workbook) -> bool {
+        self.charts == wb.charts
+            && self.pivots == wb.pivots
+            && self.filters == wb.filters
+            && self.print == wb.print
+            && self.print_dirty == wb.print_dirty
+            && self.validations == wb.validations
+            && self.validation_dirty == wb.validation_dirty
+            && self.comments == wb.comments
+            && self.comments_dirty == wb.comments_dirty
+            && self.comments_locked == wb.comments_locked
+            && self.x == wb.x
+    }
+
+    fn cost(&self) -> usize {
+        let Self { charts, pivots, filters, print, print_dirty, validations, validation_dirty, comments, comments_locked, .. } = self;
+        format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{validations:?}{validation_dirty:?}{comments:?}{comments_locked:?}").len().saturating_add(self.x.cost())
+    }
+}
+
+/// The whole workbook at one moment. What did not change since the snapshot
+/// before is shared with it (`calc::Snapshot`), so an edit costs the parts it
+/// touched, and going back still needs no other snapshot.
+#[derive(Clone)]
+pub(crate) struct WorkbookSnapshot {
+    model: calc::Snapshot,
+    extras: Arc<Extras>,
+    extras_cost: usize,
     selected_sheet: u32,
     selected_cell: (i32, i32),
-    cost: usize,
 }
 
 impl WorkbookSnapshot {
-    pub(crate) fn capture(wb: &Workbook) -> Self {
-        let model = wb.model.to_bytes();
-        let charts = wb.charts.clone();
-        let pivots = wb.pivots.clone();
-        let filters = wb.filters.clone();
-        let print = wb.print.clone();
-        let print_dirty = wb.print_dirty.clone();
-        let validations = wb.validations.clone();
-        let validation_dirty = wb.validation_dirty.clone();
-        let comments = wb.comments.clone();
-        let comments_dirty = wb.comments_dirty.clone();
-        let comments_locked = wb.comments_locked.clone();
-        let x = wb.x.clone();
-        let selected_sheet = wb.model.get_selected_sheet();
+    pub(crate) fn capture(wb: &Workbook) -> Self { Self::capture_after(wb, None) }
+
+    fn capture_after(wb: &Workbook, before: Option<&Self>) -> Self {
+        let model = calc::Snapshot::new(&wb.model, before.map(|b| &b.model));
+        let (extras, extras_cost) = match before {
+            Some(b) if b.extras.are_of(wb) => (b.extras.clone(), b.extras_cost),
+            _ => { let extras = Extras::of(wb); let cost = extras.cost(); (Arc::new(extras), cost) }
+        };
         let (_, row, column) = wb.model.get_selected_cell();
-        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{validations:?}{validation_dirty:?}{comments:?}{comments_locked:?}").len();
-        let cost = model.len().saturating_add(metadata_size).saturating_add(x.cost());
-        Self { model, charts, pivots, filters, print, print_dirty, validations, validation_dirty, comments, comments_dirty, comments_locked, x, selected_sheet, selected_cell: (row, column), cost }
+        Self { model, extras, extras_cost, selected_sheet: wb.model.get_selected_sheet(), selected_cell: (row, column) }
+    }
+
+    /// Bytes it holds that `before` does not.
+    fn cost(&self, before: Option<&Self>) -> usize {
+        let shared = before.is_some_and(|b| Arc::ptr_eq(&b.extras, &self.extras));
+        self.model.size(before.map(|b| &b.model)).saturating_add(if shared { 0 } else { self.extras_cost })
     }
 
     fn same_document(&self, other: &Self) -> bool {
-        self.model == other.model
-            && self.charts == other.charts
-            && self.pivots == other.pivots
-            && self.filters == other.filters
-            && self.print == other.print
-            && self.print_dirty == other.print_dirty
-            && self.validations == other.validations
-            && self.validation_dirty == other.validation_dirty
-            && self.comments == other.comments
-            && self.comments_dirty == other.comments_dirty
-            && self.comments_locked == other.comments_locked
-            && self.x == other.x
-    }
-
-    fn refresh_model(&mut self, wb: &Workbook) {
-        let metadata_cost = self.cost.saturating_sub(self.model.len());
-        self.model = wb.model.to_bytes();
-        self.cost = self.model.len().saturating_add(metadata_cost);
+        self.model == other.model && (Arc::ptr_eq(&self.extras, &other.extras) || self.extras == other.extras)
     }
 
     fn copy_navigation_from(&mut self, other: &Self) {
@@ -86,7 +107,8 @@ impl WorkbookSnapshot {
     }
 
     pub(crate) fn restore(&self, wb: &mut Workbook) -> Result<(), String> {
-        let mut model = UserModel::from_bytes(&self.model, LANG)?;
+        wb.model.restore(&self.model, LANG)?;
+        let model = &mut wb.model;
         let count = model.get_worksheets_properties().len();
         let selected_sheet = self.selected_sheet.min(count.saturating_sub(1) as u32);
         model.set_selected_sheet(selected_sheet)?;
@@ -95,66 +117,90 @@ impl WorkbookSnapshot {
             model.set_selected_cell(1, 1)?;
         }
 
-        wb.model = model;
-        wb.charts = self.charts.clone();
-        wb.pivots = self.pivots.clone();
-        wb.filters = self.filters.clone();
-        wb.print = self.print.clone();
-        wb.print_dirty = self.print_dirty.clone();
-        wb.validations = self.validations.clone();
-        wb.validation_dirty = self.validation_dirty.clone();
-        wb.comments = self.comments.clone();
-        wb.comments_dirty = self.comments_dirty.clone();
-        wb.comments_locked = self.comments_locked.clone();
-        wb.x = self.x.clone();
+        let e = Extras::clone(&self.extras);
+        wb.charts = e.charts;
+        wb.pivots = e.pivots;
+        wb.filters = e.filters;
+        wb.print = e.print;
+        wb.print_dirty = e.print_dirty;
+        wb.validations = e.validations;
+        wb.validation_dirty = e.validation_dirty;
+        wb.comments = e.comments;
+        wb.comments_dirty = e.comments_dirty;
+        wb.comments_locked = e.comments_locked;
+        wb.x = e.x;
         wb.sync_calc();
         Ok(())
     }
 }
 
+/// A snapshot and what it added to the one before it, or all it has if it is
+/// the oldest.
+struct Step {
+    snapshot: WorkbookSnapshot,
+    cost: usize,
+}
+
+/// The states of the workbook, from the oldest to the current one, and from
+/// there to those that were undone. Each shares with its neighbours what did
+/// not change between them.
 pub struct WorkbookHistory {
-    undo: VecDeque<WorkbookSnapshot>,
-    redo: Vec<WorkbookSnapshot>,
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
     bytes: usize,
+    limit: usize,
 }
 
 impl WorkbookHistory {
     pub fn new(wb: &Workbook) -> Self {
-        let initial = WorkbookSnapshot::capture(wb);
-        let bytes = initial.cost;
-        Self { undo: VecDeque::from([initial]), redo: Vec::new(), bytes }
+        let snapshot = WorkbookSnapshot::capture(wb);
+        let cost = snapshot.cost(None);
+        Self { undo: VecDeque::from([Step { snapshot, cost }]), redo: Vec::new(), bytes: cost, limit: MAX_BYTES }
     }
 
     /// Record a post-operation state. Navigation-only changes update the
     /// current selection without creating an action or invalidating redo.
     pub fn record(&mut self, wb: &Workbook) -> bool {
-        let next = WorkbookSnapshot::capture(wb);
         let Some(current) = self.undo.back_mut() else { return false };
-        if current.same_document(&next) {
-            current.copy_navigation_from(&next);
+        let snapshot = WorkbookSnapshot::capture_after(wb, Some(&current.snapshot));
+        if current.snapshot.same_document(&snapshot) {
+            current.snapshot.copy_navigation_from(&snapshot);
             return false;
         }
+        let cost = snapshot.cost(Some(&current.snapshot));
         self.bytes = self.bytes.saturating_sub(self.redo.iter().map(|s| s.cost).sum::<usize>());
         self.redo.clear();
-        self.bytes = self.bytes.saturating_add(next.cost);
-        self.undo.push_back(next);
+        self.bytes = self.bytes.saturating_add(cost);
+        self.undo.push_back(Step { snapshot, cost });
         self.trim();
         true
     }
 
     /// What was just recorded had this effect as well: still one step.
     pub fn amend(&mut self, wb: &Workbook) {
-        let Some(current) = self.undo.back_mut() else { return };
-        let next = WorkbookSnapshot::capture(wb);
-        self.bytes = self.bytes.saturating_sub(current.cost).saturating_add(next.cost);
-        *current = next;
+        let Some(current) = self.undo.back() else { return };
+        let snapshot = WorkbookSnapshot::capture_after(wb, Some(&current.snapshot));
+        self.replace_current(snapshot);
+    }
+
+    fn replace_current(&mut self, snapshot: WorkbookSnapshot) {
+        let Some(old) = self.undo.pop_back() else { return };
+        let cost = snapshot.cost(self.undo.back().map(|s| &s.snapshot));
+        self.bytes = self.bytes.saturating_sub(old.cost).saturating_add(cost);
+        // The one after it may have shared parts that are gone now.
+        if let Some(next) = self.redo.last_mut() {
+            let cost = next.snapshot.cost(Some(&snapshot));
+            self.bytes = self.bytes.saturating_sub(next.cost).saturating_add(cost);
+            next.cost = cost;
+        }
+        self.undo.push_back(Step { snapshot, cost });
     }
 
     pub fn note_navigation(&mut self, wb: &Workbook) {
         let Some(current) = self.undo.back_mut() else { return };
         let (_, row, column) = wb.model.get_selected_cell();
-        current.selected_sheet = wb.model.get_selected_sheet();
-        current.selected_cell = (row, column);
+        current.snapshot.selected_sheet = wb.model.get_selected_sheet();
+        current.snapshot.selected_cell = (row, column);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -168,44 +214,40 @@ impl WorkbookHistory {
     pub fn undo(&mut self, wb: &mut Workbook) -> Result<bool, String> {
         if !self.can_undo() { return Ok(false) }
         let target = self.undo.get(self.undo.len() - 2).expect("undo target");
-        target.restore(wb)?;
+        target.snapshot.restore(wb)?;
         if let Some(current) = self.undo.pop_back() {
             self.redo.push(current);
         }
-        if let Some(current) = self.undo.back_mut() {
-            let old_cost = current.cost;
-            current.refresh_model(wb);
-            self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(current.cost);
-        }
+        self.refresh_current(wb);
         Ok(true)
     }
 
     pub fn redo(&mut self, wb: &mut Workbook) -> Result<bool, String> {
         let Some(target) = self.redo.last() else { return Ok(false) };
-        target.restore(wb)?;
+        target.snapshot.restore(wb)?;
         let next = self.redo.pop().expect("redo target");
         self.undo.push_back(next);
-        if let Some(current) = self.undo.back_mut() {
-            let old_cost = current.cost;
-            current.refresh_model(wb);
-            self.bytes = self.bytes.saturating_sub(old_cost).saturating_add(current.cost);
-        }
+        self.refresh_current(wb);
         Ok(true)
     }
 
+    /// Restoring may have brought something up to date in the model (a formula
+    /// waiting for its result): that is no edit.
+    fn refresh_current(&mut self, wb: &Workbook) {
+        let Some(current) = self.undo.back() else { return };
+        let model = calc::Snapshot::new(&wb.model, Some(&current.snapshot.model));
+        let snapshot = WorkbookSnapshot { model, ..current.snapshot.clone() };
+        self.replace_current(snapshot);
+    }
+
     fn trim(&mut self) {
-        while self.undo.len() + self.redo.len() > MAX_ACTIONS + 1 {
-            if let Some(oldest) = self.undo.pop_front() {
-                self.bytes = self.bytes.saturating_sub(oldest.cost);
-            } else {
-                break;
-            }
+        while self.undo.len() + self.redo.len() > MAX_ACTIONS + 1 && self.undo.len() > 1 {
+            self.drop_oldest();
         }
-        while self.bytes > MAX_BYTES && self.undo.len() > 2 {
-            let oldest = self.undo.pop_front().expect("oldest undo");
-            self.bytes = self.bytes.saturating_sub(oldest.cost);
+        while self.bytes > self.limit && self.undo.len() > 2 {
+            self.drop_oldest();
         }
-        while self.bytes > MAX_BYTES && self.undo.len() + self.redo.len() > 2 {
+        while self.bytes > self.limit && self.undo.len() + self.redo.len() > 2 {
             if self.redo.is_empty() {
                 break;
             }
@@ -213,7 +255,21 @@ impl WorkbookHistory {
             self.bytes = self.bytes.saturating_sub(oldest.cost);
         }
     }
+
+    /// What the oldest state shared with the next one stays, and counts for that.
+    fn drop_oldest(&mut self) {
+        let Some(oldest) = self.undo.pop_front() else { return };
+        self.bytes = self.bytes.saturating_sub(oldest.cost);
+        let Some(next) = self.undo.front_mut() else { return };
+        let cost = next.snapshot.cost(None);
+        self.bytes = self.bytes.saturating_sub(next.cost).saturating_add(cost);
+        next.cost = cost;
+    }
 }
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod random_tests;
 
 #[cfg(test)]
 mod tests {

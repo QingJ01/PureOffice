@@ -98,16 +98,16 @@ impl Core {
     /// excluded, as for marks). One undo step; refused under 跟踪修订 and
     /// inside pending revisions, whose text belongs to the review.
     pub fn change_case(&mut self, mode: CaseChange) {
-        if self.sel.is_collapsed() {
+        if self.sel.is_collapsed() && self.cell_sel.is_none() {
             return;
         }
         let us = self.units();
-        let targets: Vec<(BlockId, Range<usize>)> = us
-            .iter()
-            .filter(|u| u.text && u.id != TITLE)
-            .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
+        let targets: Vec<(BlockId, Range<usize>)> = if self.cell_sel.is_some() {
+            self.cell_text_blocks().into_iter().map(|id| (id, 0..self.len_of(id))).collect()
+        } else {
+            us.iter().filter(|u| u.text && u.id != TITLE).filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r))).collect()
+        };
+        let targets: Vec<_> = targets.into_iter().filter(|(_, r)| !r.is_empty()).collect();
         let revised = |c: &Core, id: BlockId, r: &Range<usize>| {
             c.block(id).is_some_and(|b| b.move_revision.is_some())
                 || c.text_of(id).is_some_and(|t| t.spans().any(|(s, m)| s.start < r.end && r.start < s.end && (m.tracked.is_some() || m.format_revision.is_some())))

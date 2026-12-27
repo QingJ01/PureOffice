@@ -50,18 +50,24 @@ fn index_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.index.a
 /// Every marked entry in document order with the block holding it and where
 /// in its text it starts (one per marked range).
 pub fn entries(doc: &Document) -> Vec<(String, BlockId, usize)> {
-    let mut out: Vec<(String, BlockId, usize)> = vec![];
-    doc.for_each_block(|b| {
-        if !b.kind.has_text() { return; }
+    let mut out = vec![];
+    for b in &doc.blocks { entries_in(b, &mut out); }
+    out
+}
+
+/// Those of a top-level block and the ones below it.
+pub fn entries_in(top: &Block, out: &mut Vec<(String, BlockId, usize)>) {
+    if top.kind.has_text() {
         let mut last: Option<(usize, String)> = None;
-        for (r, m) in b.text.spans() {
+        for (r, m) in top.text.spans() {
             let Some(e) = index_of(m) else { last = None; continue };
             if last.as_ref().is_some_and(|(end, v)| *end == r.start && v == e) { last = Some((r.end, e.to_string())); continue; }
-            out.push((e.to_string(), b.id, r.start));
+            out.push((e.to_string(), top.id, r.start));
             last = Some((r.end, e.to_string()));
         }
-    });
-    out
+    }
+    for b in &top.children { entries_in(b, out); }
+    if let BlockKind::Table(t) = &top.kind { for b in t.rows.iter().flatten().flat_map(|c| &c.blocks) { entries_in(b, out); } }
 }
 
 /// Sort order: case-folded, Chinese by GB18030 bytes (pinyin order for the

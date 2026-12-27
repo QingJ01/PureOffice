@@ -1951,8 +1951,11 @@ fn decode_rotated(path: &Path, crop: [f32; 4], rot: u8) -> Option<Arc<RenderImag
 
 /// A new image block for pasted or picked bytes, stored in the assets
 /// folder (format, size and pixel checks on upload).
-pub(crate) fn image_block_from(bytes: &[u8], ext: &str) -> Result<Block, &'static str> {
-    let path = store_image(bytes, ext)?;
+pub(crate) fn image_block_from(bytes: &[u8], ext: &str) -> Result<Block, &'static str> { image_block_in(&Store::assets_dir(), bytes, ext) }
+
+/// The same in a folder of the caller's.
+pub(crate) fn image_block_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<Block, &'static str> {
+    let path = store_image_in(dir, bytes, ext)?;
     let mut b = Block::new(
         BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().to_string(), width: None, height: None, caption: None, wrap: None, crop: None },
         RichText::default(),
@@ -1962,7 +1965,9 @@ pub(crate) fn image_block_from(bytes: &[u8], ext: &str) -> Result<Block, &'stati
 }
 
 /// Checks picked or pasted image bytes and copies them into the assets folder.
-pub(super) fn store_image(bytes: &[u8], ext: &str) -> Result<PathBuf, &'static str> {
+pub(super) fn store_image(bytes: &[u8], ext: &str) -> Result<PathBuf, &'static str> { store_image_in(&Store::assets_dir(), bytes, ext) }
+
+fn store_image_in(dir: &Path, bytes: &[u8], ext: &str) -> Result<PathBuf, &'static str> {
     let ext = ext.to_ascii_lowercase();
     if !FORMATS.contains(&ext.as_str()) {
         return Err(BAD_FORMAT);
@@ -1975,12 +1980,14 @@ pub(super) fn store_image(bytes: &[u8], ext: &str) -> Result<PathBuf, &'static s
         .ok()
         .and_then(|r| r.into_dimensions().ok())
         .ok_or(BAD_DIMS)?;
-    let path = Store::assets_dir().join(format!("{}.{ext}", uuid::Uuid::new_v4()));
-    std::fs::write(&path, bytes).map_err(|_| BAD_DIMS)?;
+    let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, bytes)).map_err(|_| BAD_DIMS)?;
     Ok(path)
 }
 
-fn image_block_from_file(p: &Path) -> Result<Block, &'static str> {
+fn image_block_from_file(p: &Path) -> Result<Block, &'static str> { image_file_in(&Store::assets_dir(), p) }
+
+fn image_file_in(dir: &Path, p: &Path) -> Result<Block, &'static str> {
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     if !p.is_file() || !FORMATS.contains(&ext.as_str()) {
         return Err(BAD_FORMAT);
@@ -1989,7 +1996,18 @@ fn image_block_from_file(p: &Path) -> Result<Block, &'static str> {
         return Err(TOO_BIG);
     }
     let bytes = std::fs::read(p).map_err(|_| BAD_DIMS)?;
-    image_block_from(&bytes, &ext)
+    image_block_in(dir, &bytes, &ext)
+}
+
+/// A web picture as a file in `dir`: its type is what is in it, not what its address says.
+pub(crate) fn fetch_image(url: &str, dir: &Path) -> Option<PathBuf> {
+    let part = dir.join(format!("{}.web", uuid::Uuid::new_v4()));
+    if !download(url, &part) { return None }
+    let bytes = std::fs::read(&part).ok();
+    let _ = std::fs::remove_file(&part);
+    let bytes = bytes?;
+    let ext = image::guess_format(&bytes).ok()?.extensions_str().first().copied()?;
+    store_image_in(dir, &bytes, ext).ok()
 }
 
 /// File name of a remote image's download in `assets/remote`.
@@ -2006,35 +2024,47 @@ pub fn cached_remote(url: &str) -> Option<PathBuf> {
 
 /// Pasted HTML images: `data:` URIs and local files become owned assets;
 /// unreadable ones are dropped. Remote images stay remote.
-pub(crate) fn localize_pasted_images(blocks: &mut Vec<Block>) {
+pub(crate) fn localize_pasted_images(blocks: &mut Vec<Block>) { localize_images_in(&Store::assets_dir(), None, blocks); }
+
+/// The same into `dir`. Pictures already in the folder `own` stay as they are. How many were dropped.
+pub(crate) fn localize_images_in(dir: &Path, own: Option<&Path>, blocks: &mut Vec<Block>) -> usize {
     use base64::Engine;
+    let mut dropped = 0;
     blocks.retain_mut(|b| {
-        localize_pasted_images(&mut b.children);
+        if !b.children.is_empty() { dropped += localize_images_in(dir, own, &mut b.children); }
         if let BlockKind::Table(t) = &mut b.kind {
             for cell in t.rows.iter_mut().flatten() {
-                localize_pasted_images(&mut cell.blocks);
+                dropped += localize_images_in(dir, own, &mut cell.blocks);
                 if cell.blocks.is_empty() && !cell.is_covered() {
                     cell.blocks.push(Block::text(""));
                 }
             }
         }
         let BlockKind::Image { src, .. } = &b.kind else { return true };
+        if own.is_some_and(|root| crate::store::export_path_in(root, src).is_some()) { return true }
         let local = if let Some(data) = src.strip_prefix("data:image/") {
             let Some((head, payload)) = data.split_once(',') else { return false };
             let ext = head.split(';').next().unwrap_or_default().replace("jpeg", "jpg");
             let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload.trim()) else { return false };
-            image_block_from(&bytes, &ext)
+            image_block_in(dir, &bytes, &ext)
         } else if src.starts_with('/') {
-            image_block_from_file(Path::new(src.as_str()))
+            image_file_in(dir, Path::new(src.as_str()))
+        } else if own.is_some() && let Some(p) = crate::store::export_path(src) {
+            // Named from the library, where a note was copied.
+            image_file_in(dir, &p)
         } else {
             return true;
         };
         match local {
             Ok(n) => {
-                b.kind = n.kind;
+                if let BlockKind::Image { src: to, src_kind: k, .. } = n.into_data().kind && let BlockKind::Image { src, src_kind, .. } = &mut b.kind { (*src, *src_kind) = (to, k); }
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                dropped += 1;
+                false
+            }
         }
     });
+    dropped
 }
