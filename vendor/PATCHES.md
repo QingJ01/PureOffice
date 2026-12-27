@@ -259,7 +259,7 @@ diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 | 27 | `view.rs`、`window.rs` | `AnyView::cached_for(样式, 状态数)`：同 `cached`，另带一个调用方给的数，数变了就重画，不靠 `notify`。重用上一帧的画面时一并重放窗口控制区（拖动标题栏用的 `window_control_hitboxes`）；测试里 `debug_bounds` 在重用的那帧也查得到 | 标题栏、Ribbon、状态栏内容没变时重用上一帧（`src/office/strip.rs`）；它们显示的东西来自窗口和文档，不会通知这几个 view |
 | 28 | `text_system.rs`、`text_system/line.rs`、`text_system/line_layout.rs` | `WrappedLine::rewrap(宽度)`：不重新 shape，只按新宽度重算换行；`WrappedLine::decoration_runs` 的行内容量从 32 段改为 1 段（每行少约 3 KB） | 多行输入框（Markdown 源码等）逐行保存排版结果（`src/editor/field.rs`）：几万行时内存和移动的开销可以接受，改窗口宽度不用重新 shape |
 | 29 | `text_system.rs`、`platform/mac/text_system.rs`、`platform/mac.rs`、`platform.rs` | `WindowTextSystem::layout_line`（`shape_line`）按每一段自己的字体判断能不能和前一段合并；原来比的是前一段自己，颜色和下划线相同的段一律并进第一段的字体。新增 `mac_text_system()`：带本机字体的文字系统，供测试用（测试窗口里没有字体） | 一行里只有几个字加粗、倾斜或换了字体时照样显示（文字组件的正文、单元格、页眉页脚都用 `shape_line`） |
-| 30 | `platform/mac/open_type.rs` | 粗体字的后备字体也取粗体（系统字体除外，CoreText 自己会选） | Arial、Times New Roman 等西文字体里加粗的中文照样是粗体 |
+| 30 | `platform/mac/open_type.rs` | 粗体字的后备字体也取粗体（CoreText 只给系统字体自己选粗细，而且不是每个 macOS 版本都会） | Arial、Times New Roman 等西文字体里加粗的中文照样是粗体 |
 | 31 | `text_system/line.rs` | `ShapedLine::scaled(倍数)`：整行按比例放大缩小，不重新 shape | 系统字体的小字号字距更宽，文字组件按显示字号重新 shape 时，缩小显示的西文行会超出右边距 |
 
 

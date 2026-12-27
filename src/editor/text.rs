@@ -1523,6 +1523,7 @@ mod tests {
         use crate::model::{Marks, RichText};
         let system = gpui::mac_text_system();
         let spec = crate::writer::render::spec_for(&crate::writer::layout::run_style(&crate::model::BlockKind::Text, 0), 1.);
+        let mut wrong = vec![];
         for font in [None, Some("Arial"), Some("Times New Roman")] {
             let plain = Marks { font: font.map(Into::into), ..Default::default() };
             let mut t = RichText::default();
@@ -1533,9 +1534,11 @@ mod tests {
             let line = system.shape_line(t.text.clone().into(), gpui::px(14.), &super::build_runs(&t, &spec, None, None), None);
             let face = |i: usize| line.runs.iter().find(|r| r.glyphs.iter().any(|g| g.index == i)).unwrap().font_id;
             for at in [0, 1] {
-                assert!(face(at) == face(8 + at) && face(at) != face(4 + at) && face(at) != face(12 + at), "{font:?} {at}");
+                let faces = [0, 4, 8, 12].map(|i| face(i + at));
+                if faces[0] != faces[2] || faces[0] == faces[1] || faces[0] == faces[3] { wrong.push((font, at, faces)); }
             }
         }
+        assert!(wrong.is_empty(), "plain, bold, plain, italic: {wrong:?}");
     }
 
     /// Editor text shapes CJK through CoreText's PingFang fallback, while CJK

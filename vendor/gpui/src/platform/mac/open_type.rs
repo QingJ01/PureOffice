@@ -97,10 +97,9 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
 fn generate_fallback_array(fallbacks: &FontFallbacks, font_ref: CTFontRef) -> CFMutableArrayRef {
     unsafe {
         let fallback_array = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
-        // pureoffice: CoreText finds the weight of the fallbacks itself for the
-        // system's own fonts only; for the others a bold one falls back to bold.
-        let font = CTFont::wrap_under_get_rule(font_ref);
-        let bold = font.symbolic_traits().is_bold() && !font.family_name().starts_with('.');
+        // pureoffice: a bold font falls back to bold. CoreText finds that weight
+        // itself for the system's own fonts only, and not on every macOS.
+        let bold = CTFont::wrap_under_get_rule(font_ref).symbolic_traits().is_bold();
         for user_fallback in fallbacks.fallback_list() {
             let name = CFString::from(user_fallback.as_str());
             let mut fallback_desc =
