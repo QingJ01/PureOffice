@@ -15,6 +15,12 @@ fn hash(s: &str) -> u64 {
     h.finish()
 }
 
+/// Nothing but space and the places of pictures.
+fn no_text(s: &str) -> bool { s.chars().all(|c| c.is_whitespace() || c == '\u{fffc}') }
+
+/// Nothing but empty paragraphs.
+fn blank(blocks: &[Block]) -> bool { blocks.iter().all(|b| b.kind.has_text() && no_text(&b.text.text) && b.text.runs.iter().all(|r| r.marks.inline.is_none()) && blank(&b.children)) }
+
 impl WriterView {
     fn write_clip(&mut self, cx: &mut Context<Self>) -> bool {
         // (Nothing can be selected in 页眉 and 页脚, and the text's selection is not meant.)
@@ -78,9 +84,11 @@ impl WriterView {
         let html = clip.html.as_deref().map(crate::paste::html_to_rich).unwrap_or_default();
         // A picture copied on a web page: the picture itself, not where it is.
         let only_pictures = html.iter().all(|b| matches!(b.kind, BlockKind::Image { .. }));
-        if !html.is_empty() && !(only_pictures && !clip.images.is_empty()) { return of(html) }
-        if let Some(r) = clip.rtf { return of(pureoffice_core::rtf::import(&r).blocks) }
-        if clip.text.is_some_and(|t| !t.is_empty()) { return None }
+        if !blank(&html) && !(only_pictures && !clip.images.is_empty()) { return of(html) }
+        // (Pictures in RTF are not read: with nothing else in it, the one beside it is meant.)
+        if let Some(blocks) = clip.rtf.map(|r| pureoffice_core::rtf::import(&r).blocks).filter(|b| !blank(b)) { return of(blocks) }
+        // A picture is U+FFFC in the text.
+        if clip.text.is_some_and(|t| if clip.images.is_empty() { !t.is_empty() } else { !no_text(&t) }) { return None }
         let dir = super::docview::media_root().join("assets");
         of(clip.images.iter().filter_map(|i| {
             let (bytes, ext) = clipboard::image_file(i);
@@ -256,6 +264,20 @@ mod tests {
         let pictures = |v: &WriterView| v.core.doc.blocks.iter().filter_map(|b| match &b.kind { BlockKind::Image { src, width, .. } => Some((b.id, src.clone(), *width)), _ => None }).collect::<Vec<_>>();
         let got = view.read_with(cx, |v, _| pictures(v));
         assert_eq!(got.iter().map(|p| p.2).collect::<Vec<_>>(), [None, Some(20.)]);
+        // One in RTF, which is not read from there, or in HTML that has nothing else: the bitmap beside it.
+        let rtf = || Some(b"{\\rtf1\\ansi{\\pict\\pngblip\\picw40\\pich20 89504e47}\\par}".to_vec());
+        for (text, html, rtf) in [(None, None, rtf()), (Some("\u{fffc}"), None, rtf()), (Some("\n"), Some("<p> </p>"), rtf()), (None, Some("<p></p>"), None)] {
+            let clip = Clip { text: text.map(Into::into), html: html.map(Into::into), rtf, images: vec![Image::from_bytes(ImageFormat::Png, png())], ..Clip::default() };
+            cx.update(|_, app| clipboard::write(clip, app));
+            keys("cmd-v", cx);
+            assert_eq!(view.read_with(cx, |v, _| pictures(v)).len(), got.len() + 1, "{text:?} {html:?}");
+            keys("cmd-z", cx);
+        }
+        // Not when there is text.
+        cx.update(|_, app| clipboard::write(Clip { text: Some("t".into()), rtf: Some(b"{\\rtf1\\ansi t}".to_vec()), images: vec![Image::from_bytes(ImageFormat::Png, png())], ..Clip::default() }, app));
+        keys("cmd-v", cx);
+        assert_eq!(view.read_with(cx, |v, _| pictures(v)).len(), got.len());
+        keys("cmd-z", cx);
         // They are the app's own files, and are in what is saved.
         let root = super::super::docview::media_root();
         assert!(got.iter().all(|(_, src, _)| crate::store::export_path_in(&root, src).is_some()), "{got:?}");
