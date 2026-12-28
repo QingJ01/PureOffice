@@ -177,10 +177,16 @@ impl OfficeWindow {
         }
         bar = bar.child(strip);
         // ＋ opens the 新建 menu (one item per component).
+        let vp = window.viewport_size();
         let menu = self.new_menu.then(|| {
-            deferred(
+            let backdrop = deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(
+                div().id("new-menu-backdrop").occlude().w(vp.width).h(vp.height).on_mouse_down(MouseButton::Left, cx.listener(|w, _, window, cx| { cx.stop_propagation(); w.close_new_menu(window, cx); })),
+            )).with_priority(1);
+            let panel = deferred(
                 anchored().snap_to_window_with_margin(px(8.)).child(
                     div()
+                        .id("new-menu")
+                        .debug_selector(|| "new-menu".into())
                         .occlude()
                         .mt(px(34.))
                         .w(px(200.))
@@ -208,7 +214,8 @@ impl OfficeWindow {
                                 .child(div().text_size(px(13.)).text_color(fluent::text()).child(ui_text(new_label(f))))
                         })),
                 ),
-            )
+            ).with_priority(2);
+            div().child(backdrop).child(panel)
         });
         bar = bar.child(
             div()
@@ -227,8 +234,10 @@ impl OfficeWindow {
                         .cursor_pointer()
                         .hover(|d| d.bg(fluent::hover()))
                         .tip(crate::settings::tr("新建", "New"), None)
-                        .on_click(cx.listener(|w, _, _, cx| {
-                            w.new_menu = !w.new_menu;
+                        // The window has the keyboard while the menu is open: Esc closes it.
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.new_menu = true;
+                            window.focus(&w.focus);
                             cx.notify();
                         }))
                         .child(fluent::icon("add", 16., fluent::text_secondary())),
@@ -293,6 +302,13 @@ impl OfficeWindow {
             _ => open_notes_view(crate::app::View::Settings, cx),
         }
         true
+    }
+
+    /// Closes the ＋ menu: the document has the keyboard again.
+    pub(super) fn close_new_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_menu = false;
+        self.restore_document_focus(None, true, window, cx);
+        cx.notify();
     }
 
     /// Back from the 文件 page: the document has the keyboard again.
@@ -732,6 +748,34 @@ mod shell_tests {
         draw(cx);
         cx.simulate_keystrokes("cmd-t");
         cx.update(|_, app| assert!(!office.read(app).backstage && office.read(app).tabs.len() == 4));
+    }
+
+    /// The ＋ menu goes with Esc, a click elsewhere or another tab, and typing goes to the document again.
+    #[gpui::test]
+    fn the_new_menu_closes_with_escape_or_a_click_elsewhere(cx: &mut TestAppContext) {
+        let (office, cx) = open(cx);
+        new_of(&office, Family::Writer, cx);
+        new_of(&office, Family::Markdown, cx);
+        let is_open = |cx: &mut VisualTestContext| { draw(cx); cx.update(|_, app| office.read(app).new_menu) };
+        let press = |cx: &mut VisualTestContext| { draw(cx); let at = cx.debug_bounds("tab-new").unwrap().center(); cx.simulate_click(at, Modifiers::default()); };
+        for close in ["escape", "outside", "again", "tab"] {
+            press(cx);
+            assert!(is_open(cx), "{close}");
+            match close {
+                "escape" => cx.simulate_keystrokes("escape"),
+                "outside" => cx.simulate_click(gpui::point(px(400.), px(500.)), Modifiers::default()),
+                "again" => press(cx),
+                _ => cx.update(|window, app| office.update(app, |w, cx| w.switch_tab(0, window, cx))),
+            }
+            assert!(!is_open(cx), "{close}");
+            cx.update(|window, app| { let w = office.read(app); assert!(w.tabs[w.active.unwrap()].view.focus_handle(app).contains_focused(window, app), "{close}"); });
+        }
+        // The start page has the menu too.
+        cx.update(|_, app| office.update(app, |w, cx| w.show_home(cx)));
+        press(cx);
+        assert!(is_open(cx));
+        cx.simulate_keystrokes("escape");
+        assert!(!is_open(cx));
     }
 
     /// The strips keep their last drawing while nothing they show changes, and
