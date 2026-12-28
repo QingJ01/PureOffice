@@ -147,7 +147,13 @@ impl MdView {
             let path=rx.await;
             let page=this.update_in(cx,|view,window,cx| {
                 crate::office::restore_editor_focus(window,cx.entity_id(),cx);
-                path.map(|path| {view.note=Some(crate::settings::text("正在导出文档").into());cx.notify();(path,view.html_page(cx),printing::parent_of(window))})
+                let path=path?;
+                cx.notify();
+                if [&view.source_path,&view.path].into_iter().flatten().any(|source|pureoffice_core::store::same_path(source,&path)) {
+                    view.note=Some("不能用 PDF 覆盖正在编辑的 Markdown 文件，请换一个文件名 / The PDF cannot replace the Markdown file being edited: choose another name".into());return None;
+                }
+                view.note=Some(crate::settings::text("正在导出文档").into());
+                Some((path,view.html_page(cx),printing::parent_of(window)))
             });
             let Ok(Some((path,page,parent)))=page else {return};
             let html=cx.background_spawn(async move {printable(&page())}).await;
@@ -797,6 +803,14 @@ mod tests {
                     assert!(cx.did_prompt_for_new_path());
                     cx.simulate_new_path_selection(|_|None);cx.run_until_parked();
                     view.read_with(cx,|v,_|assert!(v.note.is_none(),"cancelled: nothing to say"));
+                    // The file being edited is not replaced, whatever its path is spelled like.
+                    if view.read_with(cx,|v,_|v.path.is_some()) {
+                        let alias=path.parent().unwrap().join(".").join(path.file_name().unwrap());
+                        view.update_in(cx,|v,w,cx|v.command(DocCommand::ExportPdf,w,cx));cx.run_until_parked();
+                        cx.simulate_new_path_selection(|_|Some(alias.clone()));cx.run_until_parked();
+                        view.read_with(cx,|v,_|assert!(v.note.as_ref().is_some_and(|n|n.contains("Markdown"))));
+                        assert_eq!(std::fs::read_to_string(&path).unwrap(),"# 标题\n");
+                    }
                 } else { view.read_with(cx,|v,_|assert!(v.note.is_some())); }
             }
         }
