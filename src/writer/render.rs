@@ -1286,6 +1286,23 @@ fn header_footer_story(story: &super::hf::Story, editing: bool, zoom: f32) -> An
     layer.into_any_element()
 }
 
+/// Paints a border stroke. A straight one fills whole device pixels: a path
+/// thinner than a pixel may cover no pixel's center and vanish.
+fn paint_stroke(s: &super::page_deco::Stroke, origin: Point<Pixels>, zoom: f32, ink: Hsla, window: &mut Window) {
+    let at = |(x, y): (f32, f32)| origin + point(px(x * zoom), px(y * zoom));
+    let scale = window.scale_factor();
+    if let [a, b] = s.pts[..] {
+        let device = |p: Point<Pixels>| (f32::from(p.x) * scale, f32::from(p.y) * scale);
+        if let Some((x, y, w, h)) = super::page_deco::pixel_rect(device(at(a)), device(at(b)), s.width * zoom * scale) {
+            let d = |v: f32| px(v / scale);
+            return window.paint_quad(fill(Bounds::new(point(d(x), d(y)), size(d(w), d(h))), ink));
+        }
+    }
+    let mut p = PathBuilder::stroke(px((s.width * zoom).max(1. / scale)));
+    for (i, q) in s.pts.iter().enumerate() { if i == 0 { p.move_to(at(*q)); } else { p.line_to(at(*q)); } }
+    if let Ok(path) = p.build() { window.paint_path(path, ink); }
+}
+
 /// 水印 on the canvas: the rotated text raster (or flat text when no outline
 /// font has the glyphs), or the picture, faded, centred in the text area.
 fn watermark_el(mark: &crate::page::Watermark, page: &layout::Page, zoom: f32) -> AnyElement {
@@ -1361,11 +1378,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     if !strokes.is_empty() {
         let rule_ink: Hsla = Theme::text();
         sheet = sheet.child(canvas(|_, _, _| {}, move |b, _, window, _| {
-            for (i, s) in strokes.iter().enumerate() {
-                let mut p = PathBuilder::stroke(px((s.width * zoom).max(0.5)));
-                for (j, (x, y)) in s.pts.iter().enumerate() { let q = b.origin + point(px(x * zoom), px(y * zoom)); if j == 0 { p.move_to(q); } else { p.line_to(q); } }
-                if let Ok(path) = p.build() { window.paint_path(path, if i < rule_from { border_ink } else { rule_ink }); }
-            }
+            for (i, s) in strokes.iter().enumerate() { paint_stroke(s, b.origin, zoom, if i < rule_from { border_ink } else { rule_ink }, window); }
         }).absolute().top_0().left_0().size_full());
     }
 
@@ -1407,11 +1420,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                 let (w, h) = ((page.content_w - placed.x - placed.indent_right.max(0.)).max(8.), placed.height());
                 let ink = theme::c(bd.line.color);
                 col = col.child(canvas(|_, _, _| {}, move |b, _, window, _| {
-                    for s in super::page_deco::para_border_strokes(&bd, (0., 0., w, h)) {
-                        let mut p = PathBuilder::stroke(px((s.width * zoom).max(0.5)));
-                        for (j, (x, y)) in s.pts.iter().enumerate() { let q = b.origin + point(px(x * zoom), px(y * zoom)); if j == 0 { p.move_to(q); } else { p.line_to(q); } }
-                        if let Ok(path) = p.build() { window.paint_path(path, ink); }
-                    }
+                    for s in super::page_deco::para_border_strokes(&bd, (0., 0., w, h)) { paint_stroke(&s, b.origin, zoom, ink, window); }
                 }).absolute().top_0().left_0().size_full());
             }
         }

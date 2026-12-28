@@ -70,6 +70,20 @@ pub fn box_strokes(line: &BorderLine, sides: [bool; 4], (x, y, w, h): (f32, f32,
     out
 }
 
+/// The whole device pixels a horizontal or vertical line from `a` to `b`
+/// (device px) fills, at least one across: `(x, y, w, h)`.
+pub fn pixel_rect(a: (f32, f32), b: (f32, f32), width: f32) -> Option<(f32, f32, f32, f32)> {
+    let across = width.round().max(1.);
+    let along = |p: f32, q: f32| { let from = p.min(q).round(); (from, (p.max(q).round() - from).max(1.)) };
+    if a.1 == b.1 {
+        let (x, w) = along(a.0, b.0);
+        Some((x, (a.1 - across / 2.).round(), w, across))
+    } else if a.0 == b.0 {
+        let (y, h) = along(a.1, b.1);
+        Some(((a.0 - across / 2.).round(), y, across, h))
+    } else { None }
+}
+
 /// Room a 段落边框 takes above and below the text (its space and line), px.
 pub fn para_border_room(b: &crate::model::ParaBorders) -> (f32, f32) {
     let room = (b.line.space + b.line.width * if b.line.style == LineStyle::Double { 3. } else { 1. }) * crate::page::PX_PER_PT;
@@ -129,6 +143,31 @@ mod tests {
         assert_eq!(border_strokes(&b, &setup, false).len(), 1);
         b.apply = BorderApply::FirstOnly;
         assert!(border_strokes(&b, &setup, false).is_empty());
+    }
+
+    /// 0.5pt at 100% is half a pixel on a 1x screen: every side still fills a
+    /// pixel wherever the page lies, as thick as the opposite one.
+    #[test]
+    fn thin_borders_fill_whole_pixels_on_every_side() {
+        for (landscape, scale) in [(false, 1.), (true, 1.), (false, 2.), (true, 1.5)] {
+            let mut setup = PageSetup::default();
+            setup.portrait = !landscape;
+            let b = PageBorders { line: BorderLine { style: LineStyle::Single, color: 0, width: 0.5, space: 24. }, sides: [true; 4], from_page: true, apply: BorderApply::All };
+            for zoom in [0.375, 0.5625, 0.75, 1.5] {
+                for offset in 0..40 {
+                    let o = offset as f32 * 0.137;
+                    let strokes = border_strokes(&b, &setup, true);
+                    assert_eq!(strokes.len(), 4);
+                    for s in &strokes {
+                        let at = |(x, y): (f32, f32)| ((o + x * zoom) * scale, (o + y * zoom) * scale);
+                        let (x, y, w, h) = pixel_rect(at(s.pts[0]), at(s.pts[1]), s.width * zoom * scale).unwrap();
+                        assert!([x, y, w, h].iter().all(|v| v.fract() == 0.) && w >= 1. && h >= 1., "{x} {y} {w} {h}");
+                        assert_eq!(w.min(h), (s.width * zoom * scale).round().max(1.));
+                    }
+                }
+            }
+        }
+        assert_eq!(pixel_rect((0., 0.), (3., 4.), 1.), None, "a slanted one stays a path");
     }
 
     trait StyleMut { fn style_mut(&mut self, s: LineStyle); }
