@@ -274,8 +274,8 @@ impl SheetView {
         let (sheet,row,column,value,message)=(alert.sheet,alert.row,alert.column,alert.value.clone(),alert.message.clone());
         self.close_dlg(window,cx);
         match self.wb.evaluate_once(|w|w.model.set_user_input(sheet,row,column,&value)) {
-            Ok(())=>{self.changed(cx);self.note=Some(message.into());},
-            Err(e)=>self.note=Some(e.into()),
+            Ok(())=>{self.changed(cx);self.note_input(message);},
+            Err(e)=>self.note_input(e),
         }
         cx.notify();
     }
@@ -285,8 +285,8 @@ impl SheetView {
         let sheet=self.sheet();
         let value=self.wb.dv_choice_input(sheet,row,col,&value);
         match submit_cell_input(&mut self.wb,sheet,row,col,&value) {
-            Ok(warning)=>{self.changed(cx);if let Some(warning)=warning {self.note=Some(warning.into());}},
-            Err(e)=>self.note=Some(e.into()),
+            Ok(warning)=>{self.changed(cx);if let Some(warning)=warning {self.note_input(warning);}},
+            Err(e)=>self.note_input(e),
         }
         cx.notify();
     }
@@ -305,5 +305,27 @@ mod tests {
         assert_eq!(error_index(DvErrorStyle::Information),2);
         assert!(!operator_used(DvKind::List));
         assert!(operator_used(DvKind::Whole));
+    }
+
+    /// What was said about a refused value goes with the next accepted one, or another sheet.
+    #[gpui::test]
+    fn a_refusal_goes_once_a_value_is_accepted(cx:&mut gpui::TestAppContext) {
+        use gpui::Focusable as _;
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);
+        let mut wb=pureoffice_sheet::Workbook::new("dv");wb.model.new_sheet().unwrap();wb.model.set_selected_sheet(0).unwrap();
+        wb.dv_add(0,pureoffice_sheet::DataValidation {sqref:"A1".into(),kind:DvKind::Whole,operator:DvOperator::Between,formula1:Some("1".into()),formula2:Some("3".into()),show_error:true,..Default::default()}).unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|super::super::SheetView::build(wb,None,"dv".into(),window,cx));
+        cx.simulate_resize(gpui::size(gpui::px(1000.),gpui::px(700.)));
+        let enter=|cx:&mut gpui::VisualTestContext,text:&str| {
+            cx.update(|window,app|view.update(app,|v,cx| {v.wb.select((1,1),(1,1));window.focus(&v.field.focus_handle(cx));}));
+            cx.update(|window,app|window.draw(app).clear());
+            cx.simulate_input(text);cx.simulate_keystrokes("enter");
+            view.read_with(cx,|v,_|(v.note.is_some(),v.wb.model.get_formatted_cell_value(0,1,1).unwrap()))
+        };
+        assert_eq!(enter(cx,"4"),(true,String::new()));
+        assert_eq!(enter(cx,"2"),(false,"2".into()));
+        assert!(enter(cx,"4").0);
+        view.update(cx,|v,_| {v.show_sheet(1);assert!(v.note.is_none());v.show_sheet(0);assert!(v.note.is_none());
+            v.note=Some("别的 / other".into());v.show_sheet(1);assert!(v.note.is_some(),"only what was said about the entry goes");});
     }
 }

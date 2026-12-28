@@ -10,6 +10,20 @@ pub const PALETTES: [[u32;6];3]=[
     [craft::B900,craft::B500,craft::old::G500,craft::N600,craft::O500,craft::R500],
     [craft::O500,craft::R500,craft::N600,craft::B900,craft::old::G500,craft::B500],
 ];
+/// Why data doesn't make a chart, in the language of the interface; other messages stay as they are.
+pub fn refusal(error:&str)->String {
+    let (zh,en)=match error {
+        "Select headers, categories and numeric series (maximum 10000 cells)"=>("图表数据至少要有一行标题、一行数据，以及一列类别、一列数值（最多 10000 个单元格）","Chart data needs a header row, at least one data row, a category column and a numeric column (maximum 10000 cells)"),
+        "The selected data contains no numeric values"=>("图表数据中没有数值","The chart data has no numeric values"),
+        "A pie chart needs exactly one numeric series"|"Pie charts require one nonnegative series"=>("饼图只能有一个数值系列，且数值不能为负","A pie chart needs exactly one series, without negative values"),
+        "Pie values cannot be negative"|"Doughnut charts require nonnegative series"=>("饼图和圆环图的数值不能为负","Pie and doughnut values cannot be negative"),
+        "A combo chart needs at least two numeric series (one Column and one Line)"=>("组合图至少需要两个数值系列（一个柱形、一个折线）","A combo chart needs at least two numeric series (one column and one line)"),
+        "Combo charts require 2 to 64 series"=>("组合图需要 2 到 64 个系列","A combo chart needs 2 to 64 series"),
+        "Combo charts require at least one Column and one Line series"=>("组合图至少需要一个柱形系列和一个折线系列","A combo chart needs at least one column and one line series"),
+        _=>return crate::fd::bi(error),
+    };
+    crate::settings::tr(zh,en).into()
+}
 fn color_hex(chart:&Chart,i: usize) -> u32 { chart.colors.get(i).copied().flatten().unwrap_or(PALETTES[0][i%6]) }
 fn color(chart:&Chart,i: usize) -> Hsla { c(color_hex(chart,i)) }
 fn rgba(hex: u32) -> Rgba { Rgba { r:(hex>>16) as u8,g:(hex>>8) as u8,b:hex as u8,a:1. } }
