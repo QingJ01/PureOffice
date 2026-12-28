@@ -359,12 +359,22 @@ fn data_uri(src: &str) -> Option<String> {
     let Some(bytes) = path.and_then(|p| crate::store::read_bounded(&p, 20 * 1024 * 1024).ok()) else {
         return remote.then(|| src.replace('"', "%22"));
     };
-    let mime = match image::guess_format(&bytes) {
-        Ok(f) => f.to_mime_type(),
-        Err(_) if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") => "image/svg+xml",
-        Err(_) => "image/png",
-    };
+    let mime = picture_type(&bytes).unwrap_or("image/png");
     Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes) {
+        Ok(f) => Some(f.to_mime_type()),
+        Err(_) => (bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml")).then_some("image/svg+xml"),
+    }
+}
+
+/// The picture at `path` as a data URI; `None` for a file that is not one.
+pub(crate) fn picture_uri(path: &std::path::Path) -> Option<String> {
+    use base64::Engine;
+    let bytes = crate::store::read_bounded(path, 20 * 1024 * 1024).ok()?;
+    Some(format!("data:{};base64,{}", picture_type(&bytes)?, base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 fn code(lang: &str, text: &str) -> String {

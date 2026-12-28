@@ -1,5 +1,5 @@
 use crate::model::*;
-use comrak::{Arena, Options, nodes::AstNode};
+use comrak::{Arena, Options, nodes::{AstNode, NodeValue}};
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
@@ -76,6 +76,24 @@ fn exported(blocks:Vec<Block>)->String {
     super::source_export(&Document {blocks,..Default::default()})
 }
 
+/// A paragraph that is one picture: its alternative text shows as the picture's description. A title,
+/// or a relative address with a query, has no place in the block and stays source.
+fn picture<'a>(node:&'a AstNode<'a>)->Option<Vec<Block>> {
+    if !matches!(node.data.borrow().value,NodeValue::Paragraph) {return None;}
+    let image=node.first_child().filter(|n|n.next_sibling().is_none())?;
+    let src=match &image.data.borrow().value {NodeValue::Image(link) if link.title.is_empty()&&!link.url.is_empty()=>link.url.clone(),_=>return None};
+    if src.contains(['?','#'])&&!src.contains(':') {return None;}
+    let mut alt=String::new();
+    for n in image.descendants() {match &n.data.borrow().value {
+        NodeValue::Text(t)=>alt.push_str(t),
+        NodeValue::Code(c)=>alt.push_str(&c.literal),
+        NodeValue::SoftBreak|NodeValue::LineBreak=>alt.push(' '),
+        _=>{}
+    }}
+    let mut b=Block::new(BlockKind::Image {src_kind:"src".into(),src,width:None,height:None,caption:Some(alt).filter(|a|!a.is_empty()),crop:None,wrap:None},RichText::default());
+    b.align=Align::Center;Some(vec![b])
+}
+
 fn html<'a>(node:&'a AstNode<'a>,o:&Options)->String {
     let mut bytes=vec![];if comrak::format_html(node,o,&mut bytes).is_err() {return String::new();}String::from_utf8(bytes).unwrap_or_default()
 }
@@ -116,12 +134,14 @@ fn import_with_options(source:&str,o:&Options)->Vec<Block> {
         let expected=html(node,o);
         let protected=html_literal.is_some() || matches!(&node.data.borrow().value,comrak::nodes::NodeValue::HtmlInline(_)|comrak::nodes::NodeValue::FootnoteDefinition(_)|comrak::nodes::NodeValue::FootnoteReference(_)) || node.descendants().any(|n|matches!(&n.data.borrow().value,comrak::nodes::NodeValue::HtmlBlock(_)|comrak::nodes::NodeValue::HtmlInline(_)|comrak::nodes::NodeValue::FootnoteDefinition(_)|comrak::nodes::NodeValue::FootnoteReference(_))) || raw.lines().any(|s|s.trim_start().starts_with('[')&&s.contains("]:"));
         let mut candidate=None;
-        if !protected {
+        let same=|blocks:&Vec<Block>|normalized(&comrak::markdown_to_html(&exported(blocks.clone()),o))==normalized(&expected);
+        if !protected {candidate=picture(node).filter(same);}
+        if !protected&&candidate.is_none() {
             let blocks=crate::paste::html_to_blocks(&format!("<div class=\"lark-doc\">{expected}</div>"));
-            if normalized(&comrak::markdown_to_html(&exported(blocks.clone()),o))==normalized(&expected) {candidate=Some(blocks);}
+            if same(&blocks) {candidate=Some(blocks);}
             if candidate.is_none() {
                 let blocks=crate::paste::markdown_to_blocks(raw,crate::paste::Off {file:true,..Default::default()});
-                if normalized(&comrak::markdown_to_html(&exported(blocks.clone()),o))==normalized(&expected) {candidate=Some(blocks);}
+                if same(&blocks) {candidate=Some(blocks);}
             }
         }
         append_source(&mut out,gap,raw,candidate.unwrap_or_else(||vec![source_block(raw)]));
@@ -301,6 +321,24 @@ mod tests {
         assert_eq!(normalized(&comrak::markdown_to_html(&saved,&options(true))),normalized(&comrak::markdown_to_html(&source.replacen("Editable","Edited",1),&options(true))));
         for keep in ["data-private=\"keep\"","<!--keep-->","[^n]: **rich note**","[unused]:"] {assert!(saved.contains(keep),"{keep}: {saved}");}
     }
+    /// A picture on a line of its own is a picture whatever its alternative text; the HTML after it stays source.
+    #[test]
+    fn a_described_picture_is_a_picture_and_html_after_it_stays_source() {
+        for (line,src,alt) in [("![图](images/a.png)","images/a.png",Some("图")),("![](a.png)","a.png",None),("![a *b* `c_d`\ne](<a b.png>)","a b.png",Some("a b c_d e")),("![1 \\* 2 \\[x\\]](图片.png)","图片.png",Some("1 * 2 [x]")),("![web](https://example.com/x.png?a=1)","https://example.com/x.png?a=1",Some("web"))] {
+            let source=format!("# 标题\n\n{line}\n\n<div align=\"center\"><b>HTML</b></div>\n\n正文\n");
+            let blocks=from_markdown(&source);assert_eq!(blocks.len(),4,"{line}: {blocks:?}");
+            let BlockKind::Image {src:s,caption,..}=&blocks[1].kind else {panic!("{line}: {blocks:?}")};
+            assert_eq!((s.as_str(),caption.as_deref()),(src,alt),"{line}");
+            assert_eq!(raw_source(&blocks[2]).unwrap().trim(),"<div align=\"center\"><b>HTML</b></div>");
+            let back=crate::docxml::parse(&crate::docxml::serialize(&Document{blocks,..Default::default()})).unwrap();
+            assert_eq!(normalized(&comrak::markdown_to_html(&exported(back.blocks),&options(true))),normalized(&comrak::markdown_to_html(&source,&options(true))),"{line}");
+        }
+        // What a picture block has no place for.
+        for line in ["![图](a.png \"title\")","![图](a.png?raw=1)","text ![图](a.png)","[![图](a.png)](https://example.com)"] {
+            let blocks=from_markdown(line);assert_eq!(blocks.iter().filter_map(raw_source).collect::<String>(),line);
+        }
+    }
+
     fn toggle_tasks(blocks:&mut [Block])->usize {
         let mut count=0;
         for block in blocks {
