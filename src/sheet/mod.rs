@@ -1904,7 +1904,7 @@ impl DocView for SheetView {
             DocCommand::Find | DocCommand::Replace => self.open_find(_window, cx),
             DocCommand::ExportPdf => {
                 let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
-                crate::export_pdf::save(format!("{stem}.pdf"), crate::export_pdf::sheet_doc(&self.wb), _window, cx);
+                crate::export_pdf::save(format!("{stem}.pdf"), self.path.clone(), crate::export_pdf::sheet_doc(&self.wb), _window, cx, |v: &mut Self, told| v.note = Some(told));
             }
             _ => {}
         }

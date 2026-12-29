@@ -3,6 +3,7 @@
 //! rendered by Quartz on macOS and krilla elsewhere.
 
 use gpui::*;
+use std::path::{Path, PathBuf};
 use pureoffice_core::palette::Rgba;
 use pureoffice_core::pdf::{Item, PagePaint, PdfAlign, PdfDoc, Span};
 use pureoffice_sheet::Workbook;
@@ -384,21 +385,63 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
     PdfDoc { w,h,scale:1.,pages }
 }
 
-/// Ask where to save `name` and write `doc` there.
-pub fn save<V: 'static>(name: String, doc: PdfDoc, window: &mut Window, cx: &mut Context<V>) {
+/// Ask where to save `name` and write `doc` there. `done` gets what to tell the user, if they chose
+/// a file; `source` is the file being edited, which is never replaced.
+pub fn save<V: 'static>(name: String, source: Option<PathBuf>, doc: PdfDoc, window: &mut Window, cx: &mut Context<V>, done: impl FnOnce(&mut V, SharedString) + 'static) {
     let rx = crate::transfer::save_path(&name, cx);
-    cx.spawn_in(window, async move |_, _| {
-        if let Some(path) = rx.await
-            && let Err(e) = pureoffice_core::pdf::write(&doc, &path)
-        {
-            eprintln!("export pdf: {e}");
-        }
+    cx.spawn_in(window, async move |this, cx| {
+        let Some(path) = rx.await else { return };
+        let told = if replaces(source.as_deref(), &path) {
+            KEEPS_SOURCE.into()
+        } else {
+            match pureoffice_core::pdf::render(&doc).map_err(|e| e.to_string()).and_then(|bytes| crate::store::write_atomic(&path, &bytes).map_err(|e| e.to_string())) {
+                Ok(()) => "PDF 已导出 / PDF exported".into(),
+                Err(e) => crate::localized_format!("PDF 导出失败：{}", "PDF export failed: {}", e).into(),
+            }
+        };
+        this.update(cx, |v, cx| { done(v, told); cx.notify(); }).ok();
     })
     .detach();
 }
 
+pub(crate) const KEEPS_SOURCE: &str = "不能用 PDF 覆盖正在编辑的文件，请换一个文件名 / The PDF cannot replace the file being edited: choose another name";
+
+/// Whether writing to `path` would replace the file being edited.
+pub(crate) fn replaces(source: Option<&Path>, path: &Path) -> bool { source.is_some_and(|source| crate::store::same_path(source, path)) }
+
 #[cfg(test)]
 mod tests {
+    /// 导出为 PDF says how it went, and leaves the file being edited and one it cannot replace alone.
+    #[gpui::test]
+    fn exporting_says_whether_the_pdf_was_written(cx: &mut gpui::TestAppContext) {
+        use crate::office::{DocCommand, DocOpen, DocView};
+        fn check<V: DocView>(source: Vec<u8>, ext: &str, cx: &mut gpui::TestAppContext) {
+            let dir = std::env::temp_dir().join(format!("pureoffice-pdf-export-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("folder.pdf")).unwrap();
+            let path = dir.join(format!("a.{ext}"));
+            std::fs::write(&path, &source).unwrap();
+            let (view, cx) = cx.add_window_view(|w, cx| V::open(&DocOpen::File(path.clone()), w, cx));
+            let mut export = |to: Option<PathBuf>| {
+                view.update_in(cx, |v, w, cx| v.command(DocCommand::ExportPdf, w, cx));
+                cx.run_until_parked();
+                cx.simulate_new_path_selection(|_| to);
+                cx.run_until_parked();
+                view.read_with(cx, |v, cx| v.status_items(cx).iter().find(|s| s.contains("PDF")).map(|s| s.to_string()))
+            };
+            assert_eq!(export(None), None, "cancelled: nothing to say");
+            let failed = export(Some(dir.join("folder.pdf"))).unwrap();
+            assert!(failed.contains("失败") || failed.contains("failed"), "{failed}");
+            assert_eq!(export(Some(dir.join("folder.pdf/../").join(path.file_name().unwrap()))).unwrap(), super::KEEPS_SOURCE);
+            assert_eq!(std::fs::read(&path).unwrap(), source);
+            assert!(export(Some(dir.join("a.pdf"))).unwrap().contains("PDF 已导出"));
+            assert!(std::fs::read(dir.join("a.pdf")).unwrap().starts_with(b"%PDF"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        use std::path::PathBuf;
+        check::<crate::sheet::SheetView>(super::Workbook::new("a").save(pureoffice_opc::FileKind::Xlsx).unwrap(), "xlsx", cx);
+        check::<crate::slides::SlidesView>(super::Presentation::new().save().unwrap(), "pptx", cx);
+    }
+
     #[test]
     fn explicit_margin_pdf_uses_rich_rotated_text_and_shadow_preview() {
         use pureoffice_slides::{Presentation,Shape,TextBody,Para,Run,ShadowSpec};

@@ -1,5 +1,5 @@
 use comrak::{Arena, Options, nodes::{AstNode, NodeValue}};
-use std::path::Path;
+use std::path::{Path,PathBuf};
 use url::Url;
 use uuid::Uuid;
 
@@ -8,14 +8,20 @@ const BLOCKED_IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABA
 const TABLE_CSS: &str = "table{border-collapse:collapse;display:block;width:max-content;min-width:100%;max-width:100%;overflow-x:auto}\nth,td{border:1px solid color-mix(in srgb,CanvasText 28%,transparent);padding:.45em .75em;min-width:6em;overflow-wrap:normal;word-break:normal;text-align:left}\nth[align=\"center\"],td[align=\"center\"]{text-align:center}\nth[align=\"right\"],td[align=\"right\"]{text-align:right}";
 
 pub fn export_html(source: &str, title: &str, source_path: Option<&Path>) -> String {
-    export_html_with_marker(source,title,source_path,None)
+    export_html_with_files(source,title,source_path,&[])
+}
+
+/// As [`export_html`], for a text whose [`super::Export::files`] are not in place yet: links to them
+/// go to the files they are copies of.
+pub fn export_html_with_files(source:&str,title:&str,source_path:Option<&Path>,files:&[(PathBuf,String)])->String {
+    export_html_with_marker(source,title,source_path,None,files)
 }
 
 pub(super) fn export_html_with_break_marker(source:&str,title:&str,source_path:Option<&Path>,break_marker:&str)->String {
-    export_html_with_marker(source,title,source_path,Some(break_marker))
+    export_html_with_marker(source,title,source_path,Some(break_marker),&[])
 }
 
-fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,break_marker:Option<&str>)->String {
+fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,break_marker:Option<&str>,files:&[(PathBuf,String)])->String {
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
@@ -29,6 +35,13 @@ fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,brea
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let arena = Arena::new();
     let root = comrak::parse_document(&arena, source, &options);
+    if !files.is_empty() {
+        for node in root.descendants() {
+            if let NodeValue::Image(link)|NodeValue::Link(link)=&mut node.data.borrow_mut().value
+                && let Some((file,_))=files.iter().find(|(_,rel)|super::same_link(&link.url,rel))
+                && let Ok(url)=Url::from_file_path(file) {link.url=url.to_string();}
+        }
+    }
     let base_url = source_path.and_then(file_base);
     let mut local_urls=Vec::new();
     sanitize(root, &arena, base_url.as_ref(), source, break_marker, &mut local_urls);
@@ -197,6 +210,19 @@ fn escape_html(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{export_html,file_base};
+
+    #[test]
+    fn links_to_files_not_in_place_yet_go_to_the_files() {
+        let file=std::env::temp_dir().join("图 1.png");let url=url::Url::from_file_path(&file).unwrap();
+        let files=[(file,"assets/图 1.png".to_string())];
+        let source="![](assets/图%201.png) [文件](<assets/图 1.png>) ![](assets/b.png)\n\n`](assets/图%201.png)`\n";
+        for base in [None,Some(std::path::Path::new("/isolated/a.md"))] {
+            let html=super::export_html_with_files(source,"",base,&files);
+            assert!(html.contains(&format!("src=\"{url}\""))&&html.contains(&format!("href=\"{url}\"")),"{html}");
+            assert!(html.contains("<code>](assets/图%201.png)</code>"),"{html}");
+            assert_eq!(html.matches("assets/b.png").count(),usize::from(base.is_some()),"{html}");
+        }
+    }
 
     #[test]
     fn exports_gfm_and_readable_unicode_html() {
