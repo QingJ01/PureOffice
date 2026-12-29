@@ -394,10 +394,12 @@ impl DocView for MdView {
         match open {
             DocOpen::File(p) => Self::from_file(MdFile::read(p), window, cx),
             DocOpen::Backup(meta, bytes) => {
-                if meta.kind=="md-recovery" && let Ok((doc,source,source_path))=read_recovery(bytes) {
+                if meta.kind=="md-recovery" && let Ok((doc,source,source_path,pictures))=read_recovery(bytes) {
                     let mut v=Self::build(doc,None,meta.title.clone(),window,cx);
                     v.source_path=recovery_source_path(source_path,meta.path.clone());
-                    if let Some(text)=source { v.pictures=v.visual_text(cx).1; v.open_source(&text,window,cx); }
+                    // The page still shows the pictures a save has copied: only an older copy goes by it.
+                    v.pictures=pictures.unwrap_or_else(||if source.is_some() {v.visual_text(cx).1} else {vec![]});
+                    if let Some(text)=source { v.open_source(&text,window,cx); }
                     v.dirty=true; return v;
                 }
                 let text = String::from_utf8_lossy(bytes);
@@ -463,7 +465,7 @@ impl DocView for MdView {
         let raw=self.raw_edit.as_ref().map(|(id,field,_)|(*id,field.read(cx).text.clone()));
         let source=self.source.as_ref().map(|s|s.read(cx).text.clone());
         let original=if source.is_none() {self.original.clone()} else {None};
-        let source_path=self.source_path.clone();
+        let (source_path,pictures)=(self.source_path.clone(),self.pictures.clone());
         Some(Box::new(move|| {
             if let Some((id,text))=raw {
                 let mut core=crate::editor::core::Core::new(doc);
@@ -472,7 +474,7 @@ impl DocView for MdView {
             }
             let document=crate::docxml::serialize(&doc);
             let source=source.or_else(||original.filter(|(_,f)|*f==document).and_then(|(b,_)|String::from_utf8(b).ok()));
-            md_recovery_snapshot(document,source,source_path)
+            md_recovery_snapshot(document,source,source_path,pictures)
         }))
     }
 
@@ -538,20 +540,23 @@ struct MdRecoverySnapshot {
     source:Option<String>,
     #[serde(default)]
     source_path:Option<PathBuf>,
+    /// [`MdView::pictures`]. Copies from before they were kept have none.
+    #[serde(default)]
+    pictures:Option<Pictures>,
 }
 
-fn md_recovery_snapshot(document:String,source:Option<String>,source_path:Option<PathBuf>)->Option<Vec<u8>> {
-    serde_json::to_vec(&MdRecoverySnapshot {document,source,source_path}).ok()
+fn md_recovery_snapshot(document:String,source:Option<String>,source_path:Option<PathBuf>,pictures:Pictures)->Option<Vec<u8>> {
+    serde_json::to_vec(&MdRecoverySnapshot {document,source,source_path,pictures:Some(pictures)}).ok()
 }
 
 fn recovery_source_path(source_path:Option<PathBuf>,meta_path:Option<PathBuf>)->Option<PathBuf> {
     source_path.or(meta_path)
 }
 
-pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<String>,Option<PathBuf>)> {
+pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<String>,Option<PathBuf>,Option<Pictures>)> {
     let snapshot:MdRecoverySnapshot=serde_json::from_slice(bytes)?;
     let doc=crate::docxml::parse(&snapshot.document)?;
-    Ok((doc,snapshot.source,snapshot.source_path))
+    Ok((doc,snapshot.source,snapshot.source_path,snapshot.pictures))
 }
 
 type C = Cmd<MdView>;
@@ -784,7 +789,7 @@ mod tests {
             // Later changes are not in it.
             let kept=view.read_with(cx,|v,cx|v.editor.read(cx).core.doc.clone());
             view.update(cx,|v,cx|v.editor.update(cx,|e,_|e.core.doc.blocks.push(crate::model::Block::text("later"))));
-            let (doc,source,base)=read_recovery(&std::thread::spawn(build).join().unwrap().unwrap()).unwrap();
+            let (doc,source,base,_)=read_recovery(&std::thread::spawn(build).join().unwrap().unwrap()).unwrap();
             view.update(cx,|v,cx|v.editor.update(cx,|e,_|e.core.doc=kept));
             assert_eq!(base.as_ref(),Some(&path));
             (crate::markdown::raw_source(doc.blocks.last().unwrap()).unwrap_or_else(||doc.blocks.last().unwrap().text.text.clone()),source)
@@ -858,11 +863,16 @@ mod tests {
                 if n==2||n==3 {v.append_for_test("后来",w,cx);}
                 if n==4 {v.source.as_ref().unwrap().clone().update(cx,|f,cx| {f.set_text("没有图片\n",cx);cx.emit(crate::input::TextFieldEvent::Changed);});}
             });
-            // A recovered copy knows the picture too.
+            // A recovered copy knows the picture too, also one taken before they were kept in it.
+            let recovered=|old:bool,cx:&mut gpui::VisualTestContext| {
+                let mut bytes=view.read_with(cx,|v,cx|v.backup_snapshot(cx).unwrap())().unwrap();
+                if old {let mut json:serde_json::Value=serde_json::from_slice(&bytes).unwrap();json.as_object_mut().unwrap().remove("pictures").unwrap();bytes=serde_json::to_vec(&json).unwrap();}
+                let meta=crate::office::BackupMeta {id:"put-in".into(),title:"a.md".into(),path:view.read_with(cx,|v,_|v.path.clone()),saved_at:0,kind:"md-recovery".into()};
+                view.update_in(cx,|_,w,cx|gpui::AppContext::new(cx,|cx|super::MdView::open(&DocOpen::Backup(meta,bytes),w,cx)))
+            };
             if n==0 {
-                let bytes=view.read_with(cx,|v,cx|v.backup_snapshot(cx).unwrap())().unwrap();
-                let meta=crate::office::BackupMeta {id:"put-in".into(),title:"a.md".into(),path:titled.then(||path.clone()),saved_at:0,kind:"md-recovery".into()};
-                view.update_in(cx,|v,w,cx| {let back=gpui::AppContext::new(cx,|cx|super::MdView::open(&DocOpen::Backup(meta,bytes),w,cx));assert_eq!(back.read(cx).pictures,v.pictures);assert_eq!(v.pictures.len(),1);});
+                let waiting=view.read_with(cx,|v,_|v.pictures.clone());assert_eq!(waiting.len(),1);
+                for old in [false,true] {let back=recovered(old,cx);back.read_with(cx,|v,_|assert_eq!(v.pictures,waiting,"{old}"));}
             }
             view.update_in(cx,|v,w,cx|v.save(false,w,cx));cx.run_until_parked();
             if !titled {cx.simulate_new_path_selection(|_|Some(path.clone()));cx.run_until_parked();}
@@ -874,6 +884,12 @@ mod tests {
             if n==0 {
                 std::fs::write(at.join(&link),b"touched up").unwrap();
                 view.update_in(cx,|v,w,cx|v.append_for_test("再改",w,cx));
+                // Nor does a recovered copy go back to the one in the library.
+                recovered(false,cx).update_in(cx,|v,_,cx| {
+                    assert!(v.source.is_some()&&v.pictures.is_empty(),"{:?}",v.pictures);
+                    let html=v.html_page(cx)();
+                    assert!(html.contains(&link)&&!html.contains(crate::store::Store::root_dir().to_str().unwrap()),"{html}");
+                });
                 view.update_in(cx,|v,w,cx|v.save(false,w,cx));cx.run_until_parked();
                 view.read_with(cx,|v,cx|assert!(!v.dirty(cx),"{:?}",v.note));
                 assert!(std::fs::read_to_string(&path).unwrap().contains("再改"));
@@ -951,9 +967,9 @@ mod tests {
         let source="\u{feff}# 标题\r\n\r\n[^1]: 原始脚注\r\n";
         let doc=crate::docxml::parse("<title></title>\n<image src=\"/isolated/assets/picture.png\"/>\n").unwrap();
         let bytes=serde_json::to_vec(&serde_json::json!({"document":crate::docxml::serialize(&doc),"source":source})).unwrap();
-        let (back,raw,source_path)=read_recovery(&bytes).unwrap();
+        let (back,raw,source_path,pictures)=read_recovery(&bytes).unwrap();
         assert_eq!(crate::docxml::serialize(&back),crate::docxml::serialize(&doc)); assert_eq!(raw.as_deref(),Some(source));
-        assert_eq!(source_path,None);
+        assert_eq!((source_path.as_ref(),pictures),(None,None));
         let legacy_path=std::path::PathBuf::from("/legacy/source.md");
         assert_eq!(recovery_source_path(source_path,Some(legacy_path.clone())),Some(legacy_path));
         assert!(read_recovery(b"{\"document\":123}").is_err());
@@ -966,13 +982,13 @@ mod tests {
         let source_path=dir.join("source.md");
         std::fs::write(&source_path,b"# Original source\n").unwrap();
         let doc=crate::model::Document {blocks:vec![crate::model::Block::text("Recovered")],..Default::default()};
-        let first=md_recovery_snapshot(crate::docxml::serialize(&doc),Some("# Original source\n".into()),Some(source_path.clone())).unwrap();
-        let (restored,source,path)=read_recovery(&first).unwrap();
+        let first=md_recovery_snapshot(crate::docxml::serialize(&doc),Some("# Original source\n".into()),Some(source_path.clone()),vec![]).unwrap();
+        let (restored,source,path,_)=read_recovery(&first).unwrap();
         let first_base=recovery_source_path(path,Some(source_path.clone()));
         assert_eq!(first_base.as_deref(),Some(source_path.as_path()));
 
-        let second=md_recovery_snapshot(crate::docxml::serialize(&restored),source,first_base).unwrap();
-        let (restored_again,source_again,path_again)=read_recovery(&second).unwrap();
+        let second=md_recovery_snapshot(crate::docxml::serialize(&restored),source,first_base,vec![]).unwrap();
+        let (restored_again,source_again,path_again,_)=read_recovery(&second).unwrap();
         assert_eq!(crate::docxml::serialize(&restored_again),crate::docxml::serialize(&doc));
         assert_eq!(source_again.as_deref(),Some("# Original source\n"));
         let recovered_base=recovery_source_path(path_again,None);
