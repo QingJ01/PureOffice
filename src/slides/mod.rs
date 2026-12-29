@@ -1710,7 +1710,7 @@ impl DocView for SlidesView {
             DocCommand::ExportPdf=> {
                 self.end_edit(window,cx); if self.editing { return; }
                 let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
-                crate::export_pdf::save(format!("{stem}.pdf"), crate::export_pdf::slides_doc(&self.pres), window, cx);
+                crate::export_pdf::save(format!("{stem}.pdf"), self.path.clone(), crate::export_pdf::slides_doc(&self.pres), window, cx, |v: &mut Self, told| v.note = Some(told));
             }
             _=>{}
         }

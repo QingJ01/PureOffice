@@ -38,6 +38,7 @@ pub fn export_pdf(view: &mut WriterView, window: &mut Window, cx: &mut Context<W
     cx.spawn_in(window, async move |this, cx| {
         let Some(path) = picked.await else { return };
         this.update_in(cx, |view, window, cx| {
+            if crate::export_pdf::replaces(view.path.as_deref(), &path) {view.toast(crate::export_pdf::KEEPS_SOURCE); cx.notify(); return;}
             if let Err(e)=validate_word_art(&view.core.doc) {view.toast(&e); cx.notify(); return;}
             let (doc,warnings) = match to_pdf_doc_with_warnings(view, window) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 导出失败 / Export failed: {e}"));cx.notify();return;}};
             if let Err(e) = pdf::write(&doc, &path) {
