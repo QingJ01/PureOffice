@@ -29,6 +29,9 @@ pub struct MdView {
     /// Counts the times `original` was taken from the source.
     originals: u64,
     source: Option<Entity<TextField>>,
+    /// The app's own pictures that the source, or `original`, links to in `assets/` and that no save
+    /// has put there yet.
+    pictures: Pictures,
     raw_edit: Option<(crate::model::BlockId,Entity<TextField>,bool)>,
     source_last: String,
     source_undo: Vec<SourceEdit>,
@@ -39,19 +42,30 @@ pub struct MdView {
     _subs: Vec<Subscription>,
 }
 
+/// Files to copy: (where one is, its path beside the text).
+type Pictures = Vec<(PathBuf, String)>;
+
 /// One change to the source text: what was at `at`, and what is there now.
 struct SourceEdit { at: usize, old: String, new: String }
 
 /// `doc` as the text of a file in `dir`. The app's own pictures get a copy in `assets/`; any other
-/// is the user's file, linked where it is.
-fn markdown_of(doc: Document, dir: &std::path::Path) -> crate::markdown::Export {
+/// is the user's file, linked where it is. `waiting` are pictures the text may link to by itself, in
+/// a source block.
+fn markdown_of(doc: Document, dir: &std::path::Path, waiting: &Pictures) -> crate::markdown::Export {
     // The file name is the title; the text holds only the blocks.
-    crate::markdown::export(&Document { title: Default::default(), ..doc }, &crate::markdown::Options { assets: Some("assets"), link_base: Some(dir), ..Default::default() })
+    let mut ex=crate::markdown::export(&Document { title: Default::default(), ..doc }, &crate::markdown::Options { assets: Some("assets"), link_base: Some(dir), ..Default::default() });
+    for (file,rel) in linked(waiting,&ex.text) { if !ex.files.iter().any(|(_,r)|*r==rel) { ex.files.push((file,rel)); } }
+    ex
+}
+
+/// Those of `pictures` that `text` links to.
+fn linked(pictures: &Pictures, text: &str) -> Pictures {
+    pictures.iter().filter(|(_,rel)|crate::markdown::links_to(text,rel)).cloned().collect()
 }
 
 /// The pictures next to the text, in `dir`. Never over a different file.
-fn write_assets(ex: &crate::markdown::Export, dir: &std::path::Path) -> anyhow::Result<()> {
-    for (src, rel) in &ex.files {
+fn write_assets(files: &Pictures, dir: &std::path::Path) -> anyhow::Result<()> {
+    for (src, rel) in files {
         let to = dir.join(rel);
         if let Some(p) = to.parent() {
             std::fs::create_dir_all(p)?;
@@ -82,19 +96,22 @@ impl MdView {
             _ => {}
         })];
         let source_path=path.clone();
-        MdView { editor, path, title, dirty: false, saver:Saver::default(), ribbon: Default::default(), note: None, source_path, original: None, originals: 0, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], words:Default::default(), source_find:None, _subs: subs }
+        MdView { editor, path, title, dirty: false, saver:Saver::default(), ribbon: Default::default(), note: None, source_path, original: None, originals: 0, source: None, pictures:vec![], raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], words:Default::default(), source_find:None, _subs: subs }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
         crate::docxml::serialize(&self.editor.read(cx).core.doc)
     }
 
-    fn bytes(&self, cx: &App) -> Vec<u8> {
-        if let Some(source)=&self.source { return source.read(cx).text.as_bytes().to_vec(); }
-        if let Some((bytes, fingerprint)) = &self.original && *fingerprint == self.fingerprint(cx) { return bytes.clone(); }
-        let dir=self.source_path.as_deref().or(self.path.as_deref()).and_then(|p|p.parent()).unwrap_or(std::path::Path::new(""));
-        markdown_of(self.editor.read(cx).core.doc.clone(),dir).text.into_bytes()
+    /// The visual page as text, and the pictures it links to that are not beside it yet.
+    fn visual_text(&self, cx: &App) -> (String,Pictures) {
+        if let Some((bytes, fingerprint)) = &self.original && *fingerprint == self.fingerprint(cx) { return (String::from_utf8(bytes.clone()).unwrap_or_default(),self.pictures.clone()); }
+        let ex=markdown_of(self.editor.read(cx).core.doc.clone(),self.base_dir().unwrap_or(std::path::Path::new("")),&self.pictures);
+        (ex.text,ex.files)
     }
+
+    /// The folder the text's relative links start from.
+    fn base_dir(&self) -> Option<&std::path::Path> { self.source_path.as_deref().or(self.path.as_deref()).and_then(|p|p.parent()) }
 
     /// What builds the page to export, on any thread.
     fn html_page(&self, cx: &App) -> impl FnOnce()->String+Send+use<> {
@@ -106,9 +123,9 @@ impl MdView {
             &fingerprint,
             &doc,
         );
-        let (title,source_path)=(self.title.strip_suffix(".md").unwrap_or(&self.title).to_string(),self.source_path.clone());
+        let (title,source_path,pictures)=(self.title.strip_suffix(".md").unwrap_or(&self.title).to_string(),self.source_path.clone(),self.pictures.clone());
         move||match content {
-            HtmlExportContent::Markdown(markdown)=>pureoffice_core::markdown::export_html(&markdown,&title,source_path.as_deref()),
+            HtmlExportContent::Markdown(markdown)=>pureoffice_core::markdown::export_html_with_files(&markdown,&title,source_path.as_deref(),&pictures),
             HtmlExportContent::Visual(doc)=>pureoffice_core::markdown::export_html_document(&doc,&title,source_path.as_deref()),
         }
     }
@@ -254,13 +271,13 @@ impl MdView {
         self.source_find=None;
         if let Some(source)=self.source.take() {
             let text=source.read(cx).text.clone();
-            let blocks=markdown_visual_blocks(&text,self.source_path.as_deref().or(self.path.as_deref()));
+            let blocks=markdown_visual_blocks(&text,self.base_dir(),&self.pictures);
             // As a new revision of the same editor: it lays its rows out again only for a new one.
             self.editor.update(cx,|e,cx| { e.receive_document(&crate::editor::core::Core::new(Document { blocks,..Default::default() }),cx); if let Some(b)=e.core.doc.blocks.first() { e.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(b.id,0)); } });
             self.original=Some((text.into_bytes(),self.fingerprint(cx)));
             self.originals+=1;
             self.note=Some("普通块可直接编辑；复杂语法保留为源码块，双击编辑 / Complex syntax is preserved in editable source blocks".into());
-        } else { let text=String::from_utf8(self.bytes(cx)).unwrap_or_default(); self.open_source(&text,window,cx); }
+        } else { let (text,pictures)=self.visual_text(cx); self.pictures=pictures; self.open_source(&text,window,cx); }
         window.focus(&self.focus_handle(cx)); cx.notify();
     }
 
@@ -292,8 +309,9 @@ impl EventEmitter<DocViewEvent> for MdView {}
 
 impl crate::compatibility::CompatibleSave for MdView {
     /// The new [`MdView::original`], unless the source gave a newer one since: [`MdView::originals`]
-    /// is what it was then. `None` from source mode, which has its own text.
-    type Extra=Option<(Vec<u8>,String,u64)>;
+    /// is what it was then. `None` from source mode, which has its own text. Then the pictures that
+    /// are beside the file now.
+    type Extra=(Option<(Vec<u8>,String,u64)>,Pictures);
     fn saver_mut(&mut self) -> &mut Saver {&mut self.saver}
     fn edited(&mut self) -> &mut bool {&mut self.dirty}
 
@@ -303,28 +321,33 @@ impl crate::compatibility::CompatibleSave for MdView {
         let doc=self.editor.read(cx).core.doc.clone();
         let source=self.source.as_ref().map(|s|s.read(cx).text.clone());
         let original=self.original.clone().filter(|_|self.path.as_deref()==Some(path));
-        let originals=self.originals;
+        let (originals,pictures)=(self.originals,self.pictures.clone());
         let dir=path.parent().map(|p|p.to_path_buf()).unwrap_or_default();
         Some(Job {kind:FileKind::Markdown,protection:None,build:Box::new(move|| {
-            if let Some(text)=source {return Ok((text.into_bytes(),None));}
+            if let Some(text)=source {
+                let files=linked(&pictures,&text);
+                write_assets(&files,&dir).map_err(|e|e.to_string())?;
+                return Ok((text.into_bytes(),(None,files)));
+            }
             let fingerprint=crate::docxml::serialize(&doc);
-            let bytes=match original {
-                Some((bytes,at)) if at==fingerprint=>bytes,
+            let (bytes,files)=match original {
+                Some((bytes,at)) if at==fingerprint=>{let files=linked(&pictures,&String::from_utf8_lossy(&bytes));(bytes,files)}
                 _=>{
-                    let ex=markdown_of(doc,&dir);
+                    let ex=markdown_of(doc,&dir,&pictures);
                     if ex.missing>0 {return Err(format!("Missing {} image(s)",ex.missing));}
-                    write_assets(&ex,&dir).map_err(|e|e.to_string())?;
-                    ex.text.into_bytes()
+                    (ex.text.into_bytes(),ex.files)
                 }
             };
-            Ok((bytes.clone(),Some((bytes,fingerprint,originals))))
+            write_assets(&files,&dir).map_err(|e|e.to_string())?;
+            Ok((bytes.clone(),(Some((bytes,fingerprint,originals)),files)))
         })})
     }
 
-    fn save_done(&mut self, path: PathBuf, original: Self::Extra, _cx: &mut Context<Self>) {
+    fn save_done(&mut self, path: PathBuf, (original,saved): Self::Extra, _cx: &mut Context<Self>) {
         self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.source_path = Some(path.clone());
         self.path = Some(path);
+        self.pictures.retain(|p|!saved.contains(p));
         if let Some((bytes, fingerprint, at)) = original && at == self.originals { self.original = Some((bytes, fingerprint)); }
     }
 
@@ -374,7 +397,7 @@ impl DocView for MdView {
                 if meta.kind=="md-recovery" && let Ok((doc,source,source_path))=read_recovery(bytes) {
                     let mut v=Self::build(doc,None,meta.title.clone(),window,cx);
                     v.source_path=recovery_source_path(source_path,meta.path.clone());
-                    if let Some(text)=source { v.open_source(&text,window,cx); }
+                    if let Some(text)=source { v.pictures=v.visual_text(cx).1; v.open_source(&text,window,cx); }
                     v.dirty=true; return v;
                 }
                 let text = String::from_utf8_lossy(bytes);
@@ -583,11 +606,25 @@ fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>, F
     Ok((Document { blocks, ..Default::default() }, bytes, fingerprint))
 }
 
-fn markdown_visual_blocks(source:&str,source_path:Option<&std::path::Path>)->Vec<crate::model::Block> {
+fn markdown_visual_blocks(source:&str,dir:Option<&std::path::Path>,pictures:&Pictures)->Vec<crate::model::Block> {
     let mut blocks=crate::markdown::from_markdown(source);
-    if let Some(dir)=source_path.and_then(|path|path.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
+    if let Some(dir)=dir { crate::transfer::resolve_images(&mut blocks,dir); }
+    if !pictures.is_empty() { waiting_images(&mut blocks,dir,pictures); }
     if blocks.is_empty() { blocks.push(crate::model::Block::text("")); }
     blocks
+}
+
+/// Links to `pictures`, which are not in `dir` yet, made links to where they are.
+fn waiting_images(blocks:&mut [crate::model::Block],dir:Option<&std::path::Path>,pictures:&Pictures) {
+    use crate::model::BlockKind;
+    for b in blocks {
+        waiting_images(&mut b.children,dir,pictures);
+        match &mut b.kind {
+            BlockKind::Table(t)=>for cell in t.rows.iter_mut().flatten() { waiting_images(&mut cell.blocks,dir,pictures); },
+            BlockKind::Image {src,..}=>if let Some((file,_))=pictures.iter().find(|(_,rel)|dir.map_or_else(||crate::markdown::same_link(src,rel),|dir|std::path::Path::new(src)==dir.join(rel))) { *src=file.to_string_lossy().into_owned(); },
+            _=>{}
+        }
+    }
 }
 
 fn ribbon() -> std::rc::Rc<Ribbon<MdView>> { crate::ribbon::shared(build_ribbon) }
@@ -788,6 +825,63 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A picture put in on the visual page is copied beside the file however the page is saved, and
+    /// is found before that too: back on the visual page and in an exported page.
+    #[gpui::test]
+    fn a_picture_put_in_is_kept_when_the_source_is_saved(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocOpen,DocView};
+        let dir=std::env::temp_dir().canonicalize().unwrap().join(format!("pureoffice md put in {}",uuid::Uuid::new_v4()));
+        // The picture goes into the library, as one the user puts in does.
+        std::env::var_os("PURE_OFFICE_HOME").expect("PURE_OFFICE_HOME must isolate Markdown test data");
+        let mut png=std::io::Cursor::new(vec![]);image::RgbImage::new(2,2).write_to(&mut png,image::ImageFormat::Png).unwrap();let png=png.into_inner();
+        let block=crate::editor::image::image_block_from(&png,"png").unwrap();
+        let crate::model::BlockKind::Image {src,..}=&block.kind else {unreachable!()};
+        let own=std::path::PathBuf::from(src);let link=format!("assets/{}",own.file_name().unwrap().to_str().unwrap());
+        let picture=|v:&super::MdView,cx:&gpui::App|v.editor.read(cx).core.doc.blocks.iter().find_map(|b|match &b.kind {crate::model::BlockKind::Image {src,..}=>Some(std::path::PathBuf::from(src)),_=>None});
+        // What happens between leaving the visual page and saving: nothing, a look at the visual page, an
+        // edit there, an edit of the source, the link taken out of it.
+        for (n,titled) in (0..5).flat_map(|n|[(n,true),(n,false)]) {
+            let at=dir.join(format!("{n}-{titled}"));std::fs::create_dir_all(&at).unwrap();
+            let path=at.join("a.md");std::fs::write(&path,"正文\n").unwrap();
+            let open=if titled {DocOpen::File(path.clone())} else {DocOpen::Blank};
+            let (view,cx)=cx.add_window_view(|w,cx|super::MdView::open(&open,w,cx));
+            view.update_in(cx,|v,w,cx| {
+                if titled {v.switch_for_test(w,cx);}
+                v.editor.update(cx,|e,cx| {
+                    e.core.checkpoint(crate::editor::core::EditKind::Other);e.core.doc.blocks.push(block.clone());e.core.dirty=true;e.changed(w,cx);
+                });
+                v.switch_for_test(w,cx);
+                assert!(v.source.as_ref().unwrap().read(cx).text.contains(&link),"{}",v.source.as_ref().unwrap().read(cx).text);
+                let html=v.html_page(cx)();
+                assert!(super::printable(&html).contains("src=\"data:image/png;"),"{html}");
+                if n==1||n==2 {v.switch_for_test(w,cx);assert_eq!(std::fs::read(picture(v,cx).unwrap()).unwrap(),png);}
+                if n==2||n==3 {v.append_for_test("后来",w,cx);}
+                if n==4 {v.source.as_ref().unwrap().clone().update(cx,|f,cx| {f.set_text("没有图片\n",cx);cx.emit(crate::input::TextFieldEvent::Changed);});}
+            });
+            // A recovered copy knows the picture too.
+            if n==0 {
+                let bytes=view.read_with(cx,|v,cx|v.backup_snapshot(cx).unwrap())().unwrap();
+                let meta=crate::office::BackupMeta {id:"put-in".into(),title:"a.md".into(),path:titled.then(||path.clone()),saved_at:0,kind:"md-recovery".into()};
+                view.update_in(cx,|v,w,cx| {let back=gpui::AppContext::new(cx,|cx|super::MdView::open(&DocOpen::Backup(meta,bytes),w,cx));assert_eq!(back.read(cx).pictures,v.pictures);assert_eq!(v.pictures.len(),1);});
+            }
+            view.update_in(cx,|v,w,cx|v.save(false,w,cx));cx.run_until_parked();
+            if !titled {cx.simulate_new_path_selection(|_|Some(path.clone()));cx.run_until_parked();}
+            view.read_with(cx,|v,cx|assert!(!v.dirty(cx)&&v.path.as_ref()==Some(&path),"{n} {titled}: {:?}",v.note));
+            let text=std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.contains(&link),n!=4,"{n} {titled}: {text}");
+            assert_eq!(std::fs::read(at.join(&link)).ok(),(n!=4).then(||png.clone()),"{n} {titled}");
+            // The copy is the file's own from now on: changing it does not stop the next save.
+            if n==0 {
+                std::fs::write(at.join(&link),b"touched up").unwrap();
+                view.update_in(cx,|v,w,cx|v.append_for_test("再改",w,cx));
+                view.update_in(cx,|v,w,cx|v.save(false,w,cx));cx.run_until_parked();
+                view.read_with(cx,|v,cx|assert!(!v.dirty(cx),"{:?}",v.note));
+                assert!(std::fs::read_to_string(&path).unwrap().contains("再改"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();std::fs::remove_file(own).unwrap();
+    }
+
     /// 导出为 PDF from the 文件 page, for a saved file, one that never was, and a page being edited.
     #[gpui::test]
     fn the_pdf_command_asks_where_to_save(cx:&mut gpui::TestAppContext) {
@@ -899,7 +993,7 @@ mod tests {
         std::fs::write(&image_path,b"image").unwrap();
         let encoded=image_path.to_string_lossy().replace(' ',"%20");
         let source=format!("# Recovery\n\n![]({encoded})\n");
-        let mut blocks=markdown_visual_blocks(&source,Some(&source_path));
+        let mut blocks=markdown_visual_blocks(&source,Some(&dir),&vec![]);
         let resolved=blocks.iter().find_map(|block|match &block.kind {
             crate::model::BlockKind::Image {src,..}=>Some(src.as_str()),
             _=>None,
@@ -940,7 +1034,7 @@ mod tests {
         let hash_url=file_url(&hash_image);
         let percent_url=file_url(&percent_image);
         let source=format!("![]({image_url})\n\n![]({hash_url})\n\n![]({percent_url})\n");
-        let blocks=markdown_visual_blocks(&source,Some(&source_path));
+        let blocks=markdown_visual_blocks(&source,Some(&dir),&vec![]);
         let resolved:Vec<_>=blocks.iter().filter_map(|block|match &block.kind {
             crate::model::BlockKind::Image {src,..}=>Some(src.clone()),
             _=>None,

@@ -6,7 +6,7 @@ use std::path::{Path,PathBuf};
 mod import;
 mod html;
 pub use import::{from_markdown, raw_source, raw_preview, source_block};
-pub use html::export_html;
+pub use html::{export_html, export_html_with_files};
 
 /// 导出 Markdown 设置.
 #[derive(Default)]
@@ -41,6 +41,12 @@ pub fn export(doc: &Document, opts: &Options) -> Export {
 pub fn source_export(doc:&Document)->String {
     export_paths(doc,&Options {assets:Some("assets"),..Default::default()},true).text
 }
+
+/// Whether Markdown `text` has a link to `rel`, a path of [`Export::files`], however it is escaped.
+pub fn links_to(text:&str,rel:&str)->bool {text.contains(rel)||crate::paste::percent_decode(text).contains(rel)}
+
+/// Whether the link `url` is to `rel`, as in [`links_to`].
+pub fn same_link(url:&str,rel:&str)->bool {url==rel||crate::paste::percent_decode(url)==rel}
 
 pub fn file_url_path(value:&str)->Option<PathBuf> {
     let url=url::Url::parse(value).ok()?;
@@ -213,8 +219,12 @@ impl Writer<'_> {
         if let Some(base) = self.opts.link_base {
             if src.starts_with("data:") { return src.to_string(); }
             let path = Path::new(src);
-            let beside = path.is_absolute() && base.is_absolute() && path.starts_with(base);
-            if beside || crate::store::own_file(self.opts.library_root.unwrap_or(&crate::store::Store::root_dir()), src).is_none() {
+            let library = self.opts.library_root.map_or_else(crate::store::Store::root_dir, Path::to_path_buf);
+            // Of a text kept in the library, what is beside it is its own. The library may also be
+            // in a folder of the text's (both in Documents): its pictures are the app's then too.
+            let beside = path.is_absolute() && base.is_absolute() && path.starts_with(base)
+                && matches!((base.canonicalize(), library.canonicalize()), (Ok(base), Ok(library)) if base.starts_with(&library));
+            if beside || crate::store::own_file(&library, src).is_none() {
                 return if path.is_absolute() { local_link(base, path) } else { src.to_string() };
             }
         }
@@ -493,6 +503,8 @@ mod tests {
         assert_eq!(of("gone.png".into(), &dir), ("![图](gone.png)".into(), 0));
         assert_eq!(of("data:image/png;base64,AA==".into(), &dir), ("![图](data:image/png;base64,AA==)".into(), 0));
         assert_eq!(of("assets/own.png".into(), &dir), ("![图](assets/own.png)".into(), 1), "the app's own is copied");
+        assert_eq!(of(at(&library.join("assets/own.png")), &root), ("![图](assets/own.png)".into(), 1), "also when the library is beside the text");
+        assert_eq!(of(at(&library.join("assets/own.png")), &library), ("![图](assets/own.png)".into(), 0), "a text in the library has it beside it");
         let away = dir.join("a.png");
         assert_eq!(of(at(&away), Path::new("")), (format!("![图]({})", url::Url::from_file_path(&away).unwrap()), 0), "a text without a file yet");
         std::fs::remove_dir_all(root).unwrap();
