@@ -76,7 +76,7 @@ impl SlidesView {
     pub fn insert_chart(&mut self, kind: ChartKind, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing || self.master_mode_blocked(cx) { return; }
         if let Some((chart,target_id))=self.shape_mut().and_then(|shape|shape.chart.as_ref().map(|chart|(chart.clone(),shape.id))) {
-            let mut candidate=chart.clone();if let Err(error)=candidate.set_kind(kind){self.note=Some(error.to_string().into());cx.notify();return;}
+            let mut candidate=chart.clone();if let Err(error)=candidate.set_kind(kind){self.note=Some(crate::charts::refusal(error).into());cx.notify();return;}
             if candidate==chart{return;}
             let Some(index)=self.selected else {self.note=Some("所选图表已改变 / The selected chart changed".into());cx.notify();return;};let mut path=self.group_stack.clone();path.push(index);let mut preflight=self.pres.clone();
             let Some(slide)=preflight.slides.get_mut(self.current) else {self.note=Some("幻灯片不存在 / The slide no longer exists".into());cx.notify();return;};
@@ -93,7 +93,7 @@ impl SlidesView {
             Series{name:"利润".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:None,x:None},
         ]}else{vec![Series { name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None,x:None }]};
         let mut chart=Chart { title:"季度销售".into(),kind:if kind==ChartKind::Combo{ChartKind::Column}else{kind},categories:vec!["第一季度".into(),"第二季度".into(),"第三季度".into()],series,colors:vec![] };
-        if kind==ChartKind::Combo&& let Err(error)=chart.set_kind(kind){self.note=Some(error.to_string().into());cx.notify();return;}
+        if kind==ChartKind::Combo&& let Err(error)=chart.set_kind(kind){self.note=Some(crate::charts::refusal(error).into());cx.notify();return;}
         let mut candidate=self.pres.clone();let id=match candidate.add_chart(self.current,chart){Ok(id)=>id,Err(error)=>{self.note=Some(error.into());cx.notify();return;}};
         self.checkpoint();self.pres=candidate;self.group_stack.clear();self.selected=self.pres.slides[self.current].shapes.iter().position(|s|s.id==id);self.changed(cx);
     }

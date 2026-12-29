@@ -564,11 +564,11 @@ impl Workspace {
 
     fn duplicate_theme(&mut self, id: &str, cx: &mut Context<Self>) {
         match themes::duplicate(id) {
-            Ok((new_id, p)) => {
+            // Only 编辑 CSS opens the file: that brings another app to the front.
+            Ok(new_id) => {
                 themes::load(&new_id, themes::all_loaded(), || cx.text_system().all_font_names());
                 let feishu = themes::themes().iter().find(|t| t.id == new_id).is_some_and(|t| t.style.feishu);
                 self.set_pref(move |pr| { pr.theme = new_id; pr.feishu = feishu; }, cx);
-                open_in_editor(&p, cx);
             }
             Err(e) => self.show_toast_kind(ui::ToastKind::Error, &e.to_string(), cx),
         }

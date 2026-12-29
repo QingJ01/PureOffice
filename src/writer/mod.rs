@@ -1311,10 +1311,7 @@ impl WriterView {
             self.start_hf_edit(page, footer, cx);
             return;
         }
-        self.table_menu = None;
-        self.text_menu = None;
-        self.spell_menu = None;
-        self.img_menu = None;
+        self.close_menus();
         self.cell_palette = None;
         (self.hover_table, self.hover_cell) = cell.as_ref().map(|c| (c.table, (c.row, c.col))).unzip();
         if self.hf_edit.take().is_some() {
@@ -2160,13 +2157,21 @@ impl WriterView {
         cx.notify();
     }
 
+    /// Closes whatever the right mouse button opened.
+    fn close_menus(&mut self) {
+        (self.text_menu, self.table_menu, self.spell_menu, self.img_menu) = (None, None, None, None);
+    }
+
     /// 写作区 right-click (M6): cut/copy/paste/plain paste/font/paragraph/
     /// comment/link/clear formatting.
     fn text_menu_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pos = self.text_menu?;
-        let item = |id: &'static str, label: &'static str, hint: &'static str| {
+        let (spelling, numbering) = (self.spell_rows(cx), self.numbering_rows(cx));
+        // The menu is gone before its command runs: a dialog opens over the page alone.
+        let item = |id: &'static str, label: &'static str, hint: &'static str, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .h(px(27.))
                 .mx(px(4.))
                 .px(px(10.))
@@ -2181,6 +2186,8 @@ impl WriterView {
                 .hover(|s| s.bg(Theme::fill_hover()))
                 .child(crate::settings::label(label))
                 .child(div().text_size(px(10.5)).text_color(Theme::text_caption()).child(crate::shortcuts::keys(hint)))
+                .on_click(cx.listener(move |this, _, window, cx| { this.close_menus(); run(this, window, cx); cx.notify(); }))
+                .into_any_element()
         };
         Some(
             deferred(
@@ -2193,19 +2200,19 @@ impl WriterView {
                             .occlude()
                             .w(px(220.))
                             .py(px(4.))
-                            .children(self.spell_rows(cx))
-                            .children(self.numbering_rows(cx))
+                            .children(spelling)
+                            .children(numbering)
                             .children([
-                                item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
-                                item("tm-copy", "复制", "⌘C").on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
-                                item("tm-paste", "粘贴", "⌘V").on_click(cx.listener(|this, _, _, cx| this.paste(cx))).into_any_element(),
-                                item("tm-paste-plain", "只粘贴文本", "⇧⌘V").on_click(cx.listener(|this, _, _, cx| this.paste_plain(cx))).into_any_element(),
+                                item("tm-cut", "剪切", "⌘X", |this, _, cx| this.cut(cx)),
+                                item("tm-copy", "复制", "⌘C", |this, _, cx| this.copy(cx)),
+                                item("tm-paste", "粘贴", "⌘V", |this, _, cx| this.paste(cx)),
+                                item("tm-paste-plain", "只粘贴文本", "⇧⌘V", |this, _, cx| this.paste_plain(cx)),
                                 div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
-                                item("tm-font", "字体…", "").on_click(cx.listener(|this, _, window, cx| this.open_font_dialog(window, cx))).into_any_element(),
-                                item("tm-para", "段落…", "").on_click(cx.listener(|this, _, window, cx| this.open_para_dialog(window, cx))).into_any_element(),
-                                item("tm-comment", "插入批注", "⌥⌘M").on_click(cx.listener(|this, _, window, cx| this.open_comment_dialog(window, cx))).into_any_element(),
-                                item("tm-link", "超链接…", "⌘K").on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))).into_any_element(),
-                                item("tm-clear", "清除格式", "").on_click(cx.listener(|this, _, _, cx| this.clear_format(cx))).into_any_element(),
+                                item("tm-font", "字体…", "", |this, window, cx| this.open_font_dialog(window, cx)),
+                                item("tm-para", "段落…", "", |this, window, cx| this.open_para_dialog(window, cx)),
+                                item("tm-comment", "插入批注", "⌥⌘M", |this, window, cx| this.open_comment_dialog(window, cx)),
+                                item("tm-link", "超链接…", "⌘K", |this, window, cx| this.open_link_dialog(window, cx)),
+                                item("tm-clear", "清除格式", "", |this, _, cx| this.clear_format(cx)),
                             ]),
                     ),
             )
@@ -2573,6 +2580,8 @@ impl Render for WriterView {
             let writer_id=cx.entity_id();
             cx.defer(move|cx|cx.notify(writer_id));
         }
+        // A dialog a shortcut opened over a menu closes it too.
+        if crate::office::DocView::modal_open(self, cx) { self.close_menus(); }
         // A Word page is paper: it stays light even when the app is dark.
         crate::theme::light(|| {
             div()

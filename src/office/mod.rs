@@ -1169,6 +1169,7 @@ impl OfficeWindow {
         if self.tabs[ix].view.dirty(cx) && !self.back_up(cx) { return; }
         self.active = Some(ix);
         self.backstage = false;
+        self.new_menu = false;
         let handle = self.tabs[ix].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
@@ -1177,6 +1178,7 @@ impl OfficeWindow {
     /// Select the start page (the 首页 tab).
     pub fn show_home(&mut self, cx: &mut Context<Self>) {
         self.active = None;
+        self.new_menu = false;
         cx.notify();
     }
 
@@ -1403,6 +1405,7 @@ impl OfficeWindow {
         let view = handle::show(loaded, window, cx);
         let sub = view.subscribe(window, cx);
         self.backstage = false;
+        self.new_menu = false;
         self.tabs.push(Tab { backup_id, view, _sub: sub });
         self.active = Some(self.tabs.len() - 1);
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
@@ -2288,7 +2291,11 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &NewTab, window, cx| w.new_tab(window, cx)))
             .on_action(|_: &crate::app::OpenSettings, _, cx| chrome::open_notes_view(crate::app::View::Settings, cx))
             .on_action(|_: &OpenTrash, _, cx| chrome::open_notes_view(crate::app::View::Trash, cx))
-            .on_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| if w.backstage && ev.keystroke.key == "escape" { w.close_backstage(window, cx); cx.stop_propagation(); }))
+            .on_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key != "escape" { return }
+                if w.new_menu { w.close_new_menu(window, cx); } else if w.backstage { w.close_backstage(window, cx); } else { return }
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(|w, _: &PrevTab, window, cx| w.cycle_tab(true, window, cx)))
             .on_action(cx.listener(|w, _: &NextTab, window, cx| w.cycle_tab(false, window, cx)))
             .on_action(cx.listener(|w, _: &ShowHome, _, cx| w.show_home(cx)))

@@ -1273,7 +1273,7 @@ impl SlidesView {
         self.editing = false;
         let text = self.field.read(cx).text.clone();
         if let Some(result)=self.finish_diagram(&text,cx) {
-            match result { Ok(())=> { window.focus(&self.focus); self.note=None; }, Err(e)=> { self.note=Some(e.into()); self.editing=true; window.focus(&self.field.focus_handle(cx)); } }
+            match result { Ok(())=> { window.focus(&self.focus); self.note=None; }, Err(e)=> { self.note=Some(crate::charts::refusal(&e).into()); self.editing=true; window.focus(&self.field.focus_handle(cx)); } }
             cx.notify(); return;
         }
         if let Some((shape, row, col)) = self.edit_cell.take() {

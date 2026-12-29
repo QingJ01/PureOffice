@@ -459,7 +459,7 @@ impl SheetView {
             for ((zh,en),f) in [("左","X"),("上","Y"),("宽","Width"),("高","Height")].into_iter().zip(fields) { row=row.child(div().flex_1().min_w_0().child(crate::fd::field(tr(zh,en),crate::fd::input_unit(f,"px")))); }
             body=body.child(crate::fd::section(tr("位置和大小","Position and size"))).child(row);
         } else { body=body.child(crate::fd::message(crate::fd::Tone::Info,tr("此图表的锚点无法编辑，保存时保留原始位置。","This chart's anchor can't be edited; its original position is kept."))); }
-        body.children(d.error.as_ref().map(|e|crate::fd::error(crate::fd::bi(e)))).into_any_element()
+        body.children(d.error.as_ref().map(|e|crate::fd::error(crate::charts::refusal(e)))).into_any_element()
     }
     fn choose_chart(&mut self,i:usize,cx:&mut Context<Self>) {
         let Some(obj)=self.wb.charts.get(i) else { return }; self.chart_index=Some(i);
@@ -780,7 +780,7 @@ impl SheetView {
         let range=self.wb.selection(); let sheet=self.sheet();
         match self.wb.chart_from_range(sheet,range,kind) {
             Ok(chart) => { if let Some(part)=self.wb.add_chart(sheet,chart,Some(range)) { self.chart_index=self.wb.charts.iter().position(|c|c.part==part); self.changed(cx); } },
-            Err(e) => { self.note=Some(e.to_string().into()); cx.notify(); }
+            Err(e) => { self.note=Some(crate::charts::refusal(&e.to_string()).into()); cx.notify(); }
         }
     }
     pub fn show_chart(&mut self, cx: &mut Context<Self>) {

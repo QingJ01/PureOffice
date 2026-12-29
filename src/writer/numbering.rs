@@ -119,4 +119,28 @@ mod tests {
             assert_eq!(v.core.generation, was);
         });
     }
+
+    /// 段落… and 字体… open over the page alone, and the menu does not come back with it.
+    #[gpui::test]
+    fn the_text_menu_is_gone_once_its_dialog_opens(cx: &mut TestAppContext) {
+        let doc = Document { blocks: vec![Block::text("one two")], ..Default::default() };
+        let id = doc.blocks[0].id;
+        cx.update(super::super::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        draw(cx);
+        for command in ["tm-para", "tm-font"] {
+            let at = view.read_with(cx, |v, _| v.line_hits.borrow().iter().find(|h| h.block == id).unwrap().bounds.center());
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+            draw(cx);
+            let item = cx.debug_bounds(command).unwrap().center();
+            cx.simulate_click(item, Modifiers::default());
+            assert!(view.read_with(cx, |v, cx| v.text_menu.is_none() && crate::office::DocView::modal_open(v, cx)), "{command}");
+            draw(cx);
+            view.update(cx, |v, cx| v.dialogs.update(cx, |d, _| d.active = None));
+            draw(cx);
+            assert!(view.read_with(cx, |v, _| v.text_menu.is_none()), "{command}");
+        }
+    }
 }

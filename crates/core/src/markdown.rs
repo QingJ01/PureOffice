@@ -17,6 +17,9 @@ pub struct Options<'a> {
     /// 所有内容: images are kept, local ones copied into this folder next to
     /// the .md file. None is 仅文本（不含图片和附件）.
     pub assets: Option<&'a str>,
+    /// The folder of a file the user edits: pictures that are not the app's own are linked from
+    /// there where they are, neither copied nor counted as missing.
+    pub link_base: Option<&'a Path>,
 }
 
 pub struct Export {
@@ -207,6 +210,14 @@ impl Writer<'_> {
         if src.starts_with("http://") || src.starts_with("https://") {
             return src.to_string();
         }
+        if let Some(base) = self.opts.link_base {
+            if src.starts_with("data:") { return src.to_string(); }
+            let path = Path::new(src);
+            let beside = path.is_absolute() && base.is_absolute() && path.starts_with(base);
+            if beside || crate::store::own_file(self.opts.library_root.unwrap_or(&crate::store::Store::root_dir()), src).is_none() {
+                return if path.is_absolute() { local_link(base, path) } else { src.to_string() };
+            }
+        }
         let Some(path) = crate::store::own_file(self.opts.library_root.unwrap_or(&crate::store::Store::root_dir()), src) else { self.missing += 1; return String::new() };
         if let Some((_, rel)) = self.files.iter().find(|(p, _)| *p == path) {
             return rel.clone();
@@ -267,6 +278,35 @@ fn escape(s: &str) -> String {
 
 fn text_with_break_markers(text:&str,marker:&str)->String {
     text.split('\n').map(escape).collect::<Vec<_>>().join(marker)
+}
+
+/// The link from a file in `base` to `path`: relative when they share a folder, else a `file:` URL.
+fn local_link(base: &Path, path: &Path) -> String {
+    use std::path::Component;
+    let plain = |p: &Path| p.components().fold(vec![], |mut out, c| {
+        if c == Component::ParentDir && matches!(out.last(), Some(Component::Normal(_))) { out.pop(); } else { out.push(c); }
+        out
+    }).into_iter().map(|c| c.as_os_str().to_os_string()).collect::<Vec<_>>();
+    let parts = match path.strip_prefix(base) {
+        Ok(rel) if base.is_absolute() => rel.components().map(|c| c.as_os_str().to_os_string()).collect(),
+        _ => {
+            let (from, to) = (plain(base), plain(path));
+            let same = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+            let root = path.components().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).count();
+            if same <= root { return url::Url::from_file_path(path).map(|u| u.to_string()).unwrap_or_else(|_| path.to_string_lossy().into_owned()); }
+            let mut parts = vec!["..".into(); from.len() - same];
+            parts.extend_from_slice(&to[same..]);
+            parts
+        }
+    };
+    let mut out = String::new();
+    for part in parts {
+        if !out.is_empty() { out.push('/'); }
+        for c in part.to_string_lossy().chars() {
+            if c.is_ascii_control() || " %()<>?#&\\:\"'`|".contains(c) { out.push_str(&format!("%{:02X}", c as u32)); } else { out.push(c); }
+        }
+    }
+    out
 }
 
 fn source_path_link(src:&str)->String {
@@ -433,6 +473,30 @@ fn inline_html(t:&RichText,files:&mut impl FnMut(&FileBlock)->Option<String>,bre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_that_is_the_users_own_file_is_linked_where_it_is() {
+        let root = std::env::temp_dir().join(format!("pureoffice-md-link-{}", uuid::Uuid::new_v4()));
+        let (dir, library) = (root.join("proj/docs"), root.join("library"));
+        for d in [&dir, &library.join("assets")] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(library.join("assets/own.png"), b"own").unwrap();
+        let of = |src: String, base: &Path| {
+            let b = Block::new(BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: Some("图".into()), crop: None, wrap: None }, RichText::default());
+            let out = export(&Document { blocks: vec![b], ..Default::default() }, &Options { assets: Some("assets"), library_root: Some(&library), link_base: Some(base), ..Default::default() });
+            assert_eq!(out.missing, 0);
+            (out.text.trim_end().to_string(), out.files.len())
+        };
+        let at = |p: &Path| p.to_string_lossy().into_owned();
+        for (file, link) in [(dir.join("img").join("图 (1)#%.png"), "img/图%20%281%29%23%25.png"), (dir.join("..").join("a.png"), "../a.png"), (root.join("proj").join("b.png"), "../b.png")] {
+            assert_eq!(of(at(&file), &dir), (format!("![图]({link})"), 0), "{file:?}");
+        }
+        assert_eq!(of("gone.png".into(), &dir), ("![图](gone.png)".into(), 0));
+        assert_eq!(of("data:image/png;base64,AA==".into(), &dir), ("![图](data:image/png;base64,AA==)".into(), 0));
+        assert_eq!(of("assets/own.png".into(), &dir), ("![图](assets/own.png)".into(), 1), "the app's own is copied");
+        let away = dir.join("a.png");
+        assert_eq!(of(at(&away), Path::new("")), (format!("![图]({})", url::Url::from_file_path(&away).unwrap()), 0), "a text without a file yet");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn inline_attachments_export_links_and_copies_including_tables() {

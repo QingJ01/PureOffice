@@ -48,7 +48,7 @@ impl SlidesView {
 
     fn chart_editor_change_kind(&mut self,kind:ChartKind,cx:&mut Context<Self>){
         let Some(dialog)=&mut self.chart_editor else{return};let mut candidate=dialog.draft.clone();
-        match candidate.set_kind(kind){Ok(())=>{dialog.draft=candidate;dialog.error=None;},Err(error)=>dialog.error=Some(error.to_string())}cx.notify();
+        match candidate.set_kind(kind){Ok(())=>{dialog.draft=candidate;dialog.error=None;},Err(error)=>dialog.error=Some(crate::charts::refusal(error))}cx.notify();
     }
 
     fn chart_editor_set_plot(&mut self,index:usize,plot:SeriesPlot,cx:&mut Context<Self>){
@@ -60,7 +60,7 @@ impl SlidesView {
         let Some(dialog)=&self.chart_editor else{return};let (target,base,draft)=(dialog.target.clone(),dialog.base.clone(),dialog.draft.clone());
         let target_matches=target.0==self.current&&target.1==self.group_stack&&self.selected.and_then(|index|self.active_shape(index)).is_some_and(|shape|shape.id==target.2&&shape.kind==Kind::Chart);
         if !target_matches{if let Some(dialog)=&mut self.chart_editor{dialog.error=Some(crate::settings::tr("图表目标已改变，请取消后重新打开","The chart target changed; cancel and reopen the editor").into());}cx.notify();return;}
-        if let Err(error)=draft.validate(){if let Some(dialog)=&mut self.chart_editor{dialog.error=Some(error.to_string());}cx.notify();return;}
+        if let Err(error)=draft.validate(){if let Some(dialog)=&mut self.chart_editor{dialog.error=Some(crate::charts::refusal(error));}cx.notify();return;}
         let Some(shape_index)=self.selected else{return};let path=target.1.iter().copied().chain(std::iter::once(shape_index)).collect::<Vec<_>>();
         let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(target.0)else{return};
         let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return};
@@ -313,5 +313,21 @@ mod tests {
         open_editor(&view,cx,id);click_control(cx,"slides-chart-series-0-line");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
         view.update(cx,|view,_|{let dialog=view.chart_editor.as_ref().expect("unsafe plot edit is rejected before document mutation");assert!(dialog.error.as_deref().is_some_and(|error|error.contains("plot assignment")));assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&expected));assert_eq!(view.pres.pkg.write(),package_before_plot);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()),state_before_plot);});
         cx.simulate_keystrokes("escape");draw(cx);
+    }
+
+    /// Data without its rows is refused in the interface's language, not as a damaged spreadsheet.
+    #[gpui::test]
+    fn chart_data_without_rows_is_refused_in_words(cx:&mut TestAppContext){
+        cx.update(crate::input::bind_keys);let mut presentation=pureoffice_slides::Presentation::new();
+        let mut chart=combo_chart(2);chart.kind=ChartKind::Column;for series in &mut chart.series{series.plot=None;}
+        let id=presentation.add_chart(0,chart).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Chart data".into(),window,cx));
+        select_chart(&view,cx,id);let before=view.update(cx,|view,_|view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.clone());
+        for (text,refusal) in [("Chart,A,B\n","Select headers, categories and numeric series (maximum 10000 cells)"),("Chart,A\nx,none\n","The selected data contains no numeric values")]{
+            cx.update(|window,app|view.update(app,|view,cx|{view.begin_edit(window,cx);view.field.update(cx,|field,cx|field.set_text(text,cx));view.end_edit(window,cx);}));
+            view.update(cx,|view,_|{
+                let note=view.note.clone().unwrap();assert!(note==crate::charts::refusal(refusal)&&note.starts_with(crate::settings::tr("图表数据",""))&&!note.contains("damaged"),"{text:?}: {note}");
+                assert!(view.editing);assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart,before);
+            });
+        }
     }
 }

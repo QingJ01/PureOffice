@@ -42,9 +42,11 @@ pub struct MdView {
 /// One change to the source text: what was at `at`, and what is there now.
 struct SourceEdit { at: usize, old: String, new: String }
 
-fn markdown_of(doc: Document) -> crate::markdown::Export {
+/// `doc` as the text of a file in `dir`. The app's own pictures get a copy in `assets/`; any other
+/// is the user's file, linked where it is.
+fn markdown_of(doc: Document, dir: &std::path::Path) -> crate::markdown::Export {
     // The file name is the title; the text holds only the blocks.
-    crate::markdown::export(&Document { title: Default::default(), ..doc }, &crate::markdown::Options { assets: Some("assets"), ..Default::default() })
+    crate::markdown::export(&Document { title: Default::default(), ..doc }, &crate::markdown::Options { assets: Some("assets"), link_base: Some(dir), ..Default::default() })
 }
 
 /// The pictures next to the text, in `dir`. Never over a different file.
@@ -90,11 +92,12 @@ impl MdView {
     fn bytes(&self, cx: &App) -> Vec<u8> {
         if let Some(source)=&self.source { return source.read(cx).text.as_bytes().to_vec(); }
         if let Some((bytes, fingerprint)) = &self.original && *fingerprint == self.fingerprint(cx) { return bytes.clone(); }
-        markdown_of(self.editor.read(cx).core.doc.clone()).text.into_bytes()
+        let dir=self.source_path.as_deref().or(self.path.as_deref()).and_then(|p|p.parent()).unwrap_or(std::path::Path::new(""));
+        markdown_of(self.editor.read(cx).core.doc.clone(),dir).text.into_bytes()
     }
 
-    fn export_html_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
+    /// What builds the page to export, on any thread.
+    fn html_page(&self, cx: &App) -> impl FnOnce()->String+Send+use<> {
         let fingerprint=self.fingerprint(cx);
         let doc=self.editor.read(cx).core.doc.clone();
         let content=html_export_content(
@@ -103,11 +106,16 @@ impl MdView {
             &fingerprint,
             &doc,
         );
-        let title=self.title.strip_suffix(".md").unwrap_or(&self.title);
-        let html=match content {
-            HtmlExportContent::Markdown(markdown)=>pureoffice_core::markdown::export_html(&markdown,title,self.source_path.as_deref()),
-            HtmlExportContent::Visual(doc)=>pureoffice_core::markdown::export_html_document(&doc,title,self.source_path.as_deref()),
-        };
+        let (title,source_path)=(self.title.strip_suffix(".md").unwrap_or(&self.title).to_string(),self.source_path.clone());
+        move||match content {
+            HtmlExportContent::Markdown(markdown)=>pureoffice_core::markdown::export_html(&markdown,&title,source_path.as_deref()),
+            HtmlExportContent::Visual(doc)=>pureoffice_core::markdown::export_html_document(&doc,&title,source_path.as_deref()),
+        }
+    }
+
+    fn export_html_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
+        let html=self.html_page(cx)();
         match write_html_export(&path,&html,self.source_path.as_deref()) {
             Ok(())=>self.note=Some("HTML 已导出 / HTML exported".into()),
             Err(e)=>self.note=Some(crate::localized_format!("HTML 导出失败：{}", "HTML export failed: {}", e).into()),
@@ -124,6 +132,42 @@ impl MdView {
             this.update_in(cx,|view,window,cx| {
                 if let Some(path)=path {view.export_html_to(path,cx);}
                 crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+            }).ok();
+        }).detach();
+    }
+
+    /// The exported page, laid out on A4 by the system's web view.
+    fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::printing;
+        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
+        if !printing::SUPPORTED {self.note=Some(crate::settings::text("当前系统不支持").into());cx.notify();return;}
+        let stem=self.title.trim_end_matches(".md").to_string();
+        let rx=crate::transfer::save_path(&format!("{stem}.pdf"),cx);
+        cx.spawn_in(window,async move |this,cx| {
+            let path=rx.await;
+            let page=this.update_in(cx,|view,window,cx| {
+                crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+                let path=path?;
+                cx.notify();
+                if [&view.source_path,&view.path].into_iter().flatten().any(|source|pureoffice_core::store::same_path(source,&path)) {
+                    view.note=Some("不能用 PDF 覆盖正在编辑的 Markdown 文件，请换一个文件名 / The PDF cannot replace the Markdown file being edited: choose another name".into());return None;
+                }
+                view.note=Some(crate::settings::text("正在导出文档").into());
+                Some((path,view.html_page(cx),printing::parent_of(window)))
+            });
+            let Ok(Some((path,page,parent)))=page else {return};
+            let html=cx.background_spawn(async move {printable(&page())}).await;
+            // Printed aside first: a failure leaves the file that was there.
+            let aside=std::env::temp_dir().join(format!("pureoffice-{}.pdf",uuid::Uuid::new_v4()));
+            let printed=printing::run(html,stem,printing::Job::Pdf(aside.clone()),parent,cx).await;
+            let result=printed.and_then(|_|std::fs::read(&aside).map_err(|e|e.to_string())).and_then(|bytes|crate::store::write_atomic(&path,&bytes).map_err(|e|e.to_string()));
+            let _=std::fs::remove_file(&aside);
+            this.update(cx,|view,cx| {
+                view.note=Some(match result {
+                    Ok(())=>"PDF 已导出 / PDF exported".into(),
+                    Err(e)=>crate::localized_format!("PDF 导出失败：{}", "PDF export failed: {}", e).into(),
+                });
+                cx.notify();
             }).ok();
         }).detach();
     }
@@ -267,7 +311,7 @@ impl crate::compatibility::CompatibleSave for MdView {
             let bytes=match original {
                 Some((bytes,at)) if at==fingerprint=>bytes,
                 _=>{
-                    let ex=markdown_of(doc);
+                    let ex=markdown_of(doc,&dir);
                     if ex.missing>0 {return Err(format!("Missing {} image(s)",ex.missing));}
                     write_assets(&ex,&dir).map_err(|e|e.to_string())?;
                     ex.text.into_bytes()
@@ -378,9 +422,10 @@ impl DocView for MdView {
     }
 
     fn command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
-        if let DocCommand::Find | DocCommand::Replace = command {
-            let replace = matches!(command, DocCommand::Replace);
-            self.open_find(replace,window,cx);
+        match command {
+            DocCommand::Find | DocCommand::Replace => self.open_find(matches!(command, DocCommand::Replace),window,cx),
+            DocCommand::ExportPdf => self.export_pdf(window,cx),
+            _ => {}
         }
     }
 
@@ -502,6 +547,26 @@ fn html_markdown_source(source:Option<&str>,original:Option<(&[u8],&str)>,finger
         HtmlExportContent::Markdown(source)=>source,
         HtmlExportContent::Visual(doc)=>crate::markdown::source_export(&doc),
     }
+}
+
+/// The exported page for paper: always light, nothing cut off at a scrolling edge, and the local
+/// pictures inside it, since the page is loaded without access to files.
+fn printable(html:&str)->String {
+    let html=html.replacen("color-scheme:light dark","color-scheme:light",1).replacen("\n</style>","\nbody{padding:0;max-width:none}\npre{white-space:pre-wrap;overflow:visible}\ntable{display:table;width:auto;min-width:0;overflow:visible}\nth,td{min-width:0;overflow-wrap:anywhere}\ntr,img{break-inside:avoid}\nh1,h2,h3,h4,h5,h6{break-after:avoid}\n</style>",1);
+    const SRC:&str="src=\"file:";
+    let mut out=String::with_capacity(html.len());let mut rest=html.as_str();
+    // Quotes in the text are escaped: this is only ever an attribute.
+    while let Some(at)=rest.find(SRC) {
+        let from=at+"src=\"".len();let Some(len)=rest[from..].find('"') else {break};
+        out.push_str(&rest[..from]);
+        let url=&rest[from..from+len];
+        match pureoffice_core::markdown::file_url_path(&url.replace("&amp;","&").replace("&#39;","'")).and_then(|path|crate::html::picture_uri(&path)) {
+            Some(data)=>out.push_str(&data),
+            None=>out.push_str(url),
+        }
+        rest=&rest[from+len..];
+    }
+    out.push_str(rest);out
 }
 
 fn write_html_export(path:&std::path::Path,html:&str,source_path:Option<&std::path::Path>)->anyhow::Result<()> {
@@ -696,6 +761,75 @@ mod tests {
         assert_eq!(taken(cx),("<b>原样</b>".into(),None));
         view.update_in(cx,|v,w,cx|{v.open_raw(id,w,cx);v.raw_edit.as_ref().unwrap().1.clone().update(cx,|f,cx|f.set_text("<i>还没应用</i>",cx));});
         assert_eq!(taken(cx),("<i>还没应用</i>".into(),None));
+    }
+
+    /// Editing the visual page of a file with pictures beside it saves their links as they were.
+    #[gpui::test]
+    fn pictures_beside_the_file_keep_their_links_when_the_visual_page_is_saved(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocOpen,DocView};
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-pictures-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("图 片")).unwrap();
+        std::fs::write(dir.join("图 片/a.png"),b"picture").unwrap();
+        let path=dir.join("a.md");let file="![说明](图%20片/a.png)\n\n<b>原样</b>\n\n![](gone.png)\n";
+        std::fs::write(&path,file).unwrap();
+        let (view,cx)=cx.add_window_view(|w,cx|super::MdView::open(&DocOpen::File(path.clone()),w,cx));
+        view.update_in(cx,|v,w,cx| {
+            v.switch_for_test(w,cx);
+            let doc=&v.editor.read(cx).core.doc;
+            assert!(matches!(&doc.blocks[0].kind,crate::model::BlockKind::Image {src,caption,..} if std::path::Path::new(src)==dir.join("图 片/a.png")&&caption.as_deref()==Some("说明")),"{:?}",doc.blocks[0]);
+            assert_eq!(crate::markdown::raw_source(&doc.blocks[1]).unwrap().trim(),"<b>原样</b>");
+            v.append_for_test("新的一段",w,cx);
+        });
+        view.update_in(cx,|v,w,cx|v.save(false,w,cx));
+        cx.run_until_parked();
+        view.read_with(cx,|v,cx|assert!(!v.dirty(cx)&&v.note.is_none(),"{:?}",v.note));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end().replace("\n\n\n","\n\n"),format!("{file}\n新的一段"));
+        assert!(!dir.join("assets").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 导出为 PDF from the 文件 page, for a saved file, one that never was, and a page being edited.
+    #[gpui::test]
+    fn the_pdf_command_asks_where_to_save(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocCommand,DocOpen,DocView};
+        let path=std::env::temp_dir().join(format!("pureoffice-md-pdf-{}.md",uuid::Uuid::new_v4()));
+        std::fs::write(&path,"# 标题\n").unwrap();
+        for open in [DocOpen::File(path.clone()),DocOpen::Blank] {
+            let (view,cx)=cx.add_window_view(|w,cx|super::MdView::open(&open,w,cx));
+            for _ in 0..2 {
+                view.update_in(cx,|v,w,cx| {v.switch_for_test(w,cx);v.note=None;v.command(DocCommand::ExportPdf,w,cx);});
+                cx.run_until_parked();
+                if crate::printing::SUPPORTED {
+                    assert!(cx.did_prompt_for_new_path());
+                    cx.simulate_new_path_selection(|_|None);cx.run_until_parked();
+                    view.read_with(cx,|v,_|assert!(v.note.is_none(),"cancelled: nothing to say"));
+                    // The file being edited is not replaced, whatever its path is spelled like.
+                    if view.read_with(cx,|v,_|v.path.is_some()) {
+                        let alias=path.parent().unwrap().join(".").join(path.file_name().unwrap());
+                        view.update_in(cx,|v,w,cx|v.command(DocCommand::ExportPdf,w,cx));cx.run_until_parked();
+                        cx.simulate_new_path_selection(|_|Some(alias.clone()));cx.run_until_parked();
+                        view.read_with(cx,|v,_|assert!(v.note.as_ref().is_some_and(|n|n.contains("Markdown"))));
+                        assert_eq!(std::fs::read_to_string(&path).unwrap(),"# 标题\n");
+                    }
+                } else { view.read_with(cx,|v,_|assert!(v.note.is_some())); }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_printed_page_is_light_and_holds_its_pictures() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-print-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a&b.png"),b"\x89PNG\r\n\x1a\n").unwrap();std::fs::write(dir.join("secret.txt"),b"secret").unwrap();
+        let source="![甲](a&b.png) ![乙](secret.txt) ![丙](gone.png)\n\n`src=\"file:///x\"`\n";
+        let html=crate::markdown::export_html(source,"Print",Some(&dir.join("a.md")));
+        assert!(html.contains("color-scheme:light dark"));
+        let page=super::printable(&html);
+        assert!(page.contains("color-scheme:light;")&&page.contains("white-space:pre-wrap"),"{page}");
+        assert!(page.contains("src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"甲\""),"{page}");
+        assert!(page.contains("secret.txt\" alt=\"乙\"")&&page.contains("gone.png\" alt=\"丙\"")&&page.contains("src=&quot;file:///x&quot;"),"only pictures are read: {page}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Everything typed in the source shows the first time it is switched to the visual page, and

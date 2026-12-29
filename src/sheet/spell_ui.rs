@@ -103,8 +103,8 @@ impl SheetView {
         let mut text = content;
         text.replace_range(range, to);
         match submit_cell_input(&mut self.wb, sheet, row, col, &text) {
-            Ok(warning) => { self.changed(cx); if let Some(w) = warning { self.note = Some(w.into()) } cx.notify(); Some(end) }
-            Err(e) => { self.note = Some(e.into()); cx.notify(); None }
+            Ok(warning) => { self.changed(cx); if let Some(w) = warning { self.note_input(w) } cx.notify(); Some(end) }
+            Err(e) => { self.note_input(e); cx.notify(); None }
         }
     }
 }

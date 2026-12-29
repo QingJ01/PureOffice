@@ -456,6 +456,7 @@ impl SheetView {
         self.x.arrows.clear();
         // Something was allowed since the last refusal.
         if self.refused().is_some() { self.note = None; }
+        self.clear_input_note();
         // Manual calculation: whatever the command entered has its result.
         self.wb.sync_calc();
         // 模拟运算表 follow their inputs (IronCalc can't evaluate TABLE()).
@@ -475,6 +476,18 @@ impl SheetView {
         cx.notify();
     }
 
+    /// Says what is wrong with something typed (数据验证, a time that isn't one), until the next entry.
+    fn note_input(&mut self, message: impl Into<SharedString>) {
+        let message = message.into();
+        self.x.input_note = Some(message.clone());
+        self.note = Some(message);
+    }
+
+    /// Another entry, edit or sheet: what was said about the last one is over.
+    fn clear_input_note(&mut self) {
+        if let Some(m) = self.x.input_note.take() && self.note.as_ref() == Some(&m) { self.note = None; }
+    }
+
     /// Shows another sheet. What was picked on the one before isn't any more.
     fn show_sheet(&mut self, sheet: u32) {
         let _ = self.wb.model.set_selected_sheet(sheet);
@@ -486,6 +499,7 @@ impl SheetView {
         self.chart_index = None;
         self.x.drawing = None;
         self.x.slicer = None;
+        self.clear_input_note();
         let (_, r, c) = self.wb.model.get_selected_cell();
         self.anchor = (r, c);
     }
@@ -569,6 +583,7 @@ impl SheetView {
         if self.mode == Mode::Ready {
             return;
         }
+        self.clear_input_note();
         if self.refuse(Guard::Cell, cx) { return self.cancel(cx) }
         let text = self.field.read(cx).text.clone();
         let (r, c) = self.cursor();
@@ -585,12 +600,12 @@ impl SheetView {
                         self.dlg=Some(Dlg::ValidationAlert(validation_ui::ValidationAlert{sheet,row:r,column:c,value,message,warning:matches!(rule.error_style,DvErrorStyle::Warning)}));
                     } else {
                         match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
-                            Ok(warning) => { self.wb.grow_table_for(sheet, r, c); self.changed(cx); if let Some(warning)=warning {self.note=Some(warning.into());cx.notify();} }
-                            Err(e) => { self.note = Some(e.into()); cx.notify(); }
+                            Ok(warning) => { self.wb.grow_table_for(sheet, r, c); self.changed(cx); if let Some(warning)=warning {self.note_input(warning);cx.notify();} }
+                            Err(e) => { self.note_input(e); cx.notify(); }
                         }
                     }
                 }
-                Err(e)=>{self.note=Some(e.into());cx.notify();}
+                Err(e)=>{self.note_input(e);cx.notify();}
             }
         }
         self.cancel(cx);

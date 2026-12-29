@@ -723,7 +723,7 @@ pub fn editable_file(id: &str) -> std::io::Result<PathBuf> {
 }
 
 /// A new theme file copied from `id`, under a new id and name.
-pub fn duplicate(id: &str) -> std::io::Result<(String, PathBuf)> {
+pub fn duplicate(id: &str) -> std::io::Result<String> {
     let list = THEMES.read().unwrap();
     let t = list.iter().find(|t| t.id == id).ok_or_else(|| std::io::Error::other("no such theme"))?;
     let src = match &t.path { Some(p) => std::fs::read_to_string(p)?, None => t.bundled.unwrap_or_default().to_string() };
@@ -741,7 +741,7 @@ pub fn duplicate(id: &str) -> std::io::Result<(String, PathBuf)> {
         out.push('\n');
     }
     std::fs::write(&p, out)?;
-    Ok((new_id, p))
+    Ok(new_id)
 }
 
 /// Drop the user's copy of a built-in theme (or delete a theme of their own).

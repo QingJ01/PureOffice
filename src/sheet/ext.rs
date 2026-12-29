@@ -17,6 +17,8 @@ pub(super) struct ViewExt {
     pub images: HashMap<(usize, usize), Option<Arc<RenderImage>>>,
     /// 追踪引用 / 从属单元格 arrows (gone with the next edit).
     pub arrows: Vec<super::audit_ui::Arrow>,
+    /// What the status note says about the last thing typed (gone with the next entry).
+    pub input_note: Option<gpui::SharedString>,
     /// The selected 切片器 and its drag.
     pub slicer: Option<usize>,
     pub slicer_drag: Option<super::slicers_ui::SlicerDrag>,
